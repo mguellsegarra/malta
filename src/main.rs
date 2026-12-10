@@ -1,6 +1,10 @@
+#![recursion_limit = "512"]
+
 mod bridge;
 mod delta;
 mod matrix;
+mod matrix_session;
+mod matrix_verification;
 mod state;
 
 use std::env;
@@ -37,7 +41,7 @@ fn rpc_program() -> PathBuf {
 
 fn usage() {
     println!(
-        "Usage: malta [--daemon] [CONFIG.toml]\n\nDefaults to an interactive console and malta.toml. Set MALTA_MATRIX_TOKEN to a Matrix access token."
+        "Usage: malta [--daemon | --matrix-login | --matrix-recover] [CONFIG.toml]\n\nRun --matrix-login once to create a Matrix device, then start Malta normally.\nUse --matrix-recover with MALTA_MATRIX_RECOVERY_KEY to recover that device’s Matrix keys."
     );
 }
 
@@ -74,14 +78,19 @@ async fn main() {
 
 async fn run() -> Result<()> {
     let mut path = None;
-    let mut interactive = true;
+    let mut mode = None;
     for arg in env::args_os().skip(1) {
         match arg.to_str() {
             Some("--help" | "-h") => {
                 usage();
                 return Ok(());
             }
-            Some("--daemon") => interactive = false,
+            Some(flag @ ("--daemon" | "--matrix-login" | "--matrix-recover")) => {
+                ensure!(
+                    mode.replace(flag.to_owned()).is_none(),
+                    "choose one operating mode"
+                );
+            }
             Some(flag) if flag.starts_with('-') => anyhow::bail!("unknown option {flag}"),
             _ => {
                 ensure!(path.is_none(), "expected a single configuration file path");
@@ -129,20 +138,54 @@ async fn run() -> Result<()> {
         "chatmail_domain must be a Chatmail relay hostname"
     );
 
-    let token = env::var("MALTA_MATRIX_TOKEN").context("set MALTA_MATRIX_TOKEN")?;
-    ensure!(!token.trim().is_empty(), "MALTA_MATRIX_TOKEN is empty");
     let dir = base.join(config.data_dir);
     private_dir(&dir)?;
     let dir = dir.canonicalize()?;
-    let matrix = Matrix::connect(homeserver.clone(), token)
+    let lock = Store::lock(&dir)?;
+    matrix::init_tls();
+    let server = homeserver.as_str().trim_end_matches('/');
+    if mode.as_deref() == Some("--matrix-login") {
+        let user = env::var("MALTA_MATRIX_USER").ok();
+        let password = env::var("MALTA_MATRIX_PASSWORD").ok();
+        ensure!(
+            user.is_some() == password.is_some(),
+            "set both MALTA_MATRIX_USER and MALTA_MATRIX_PASSWORD for password login"
+        );
+        let login = matrix_session::Login::start(
+            homeserver,
+            &dir,
+            user.as_deref().zip(password.as_deref()),
+        )
+        .await?;
+        let _store = Store::open(&dir, server, login.user(), relay, lock)?;
+        return login.save(&dir);
+    }
+    let device = matrix_session::restore(homeserver, &dir).await?;
+    if mode.as_deref() == Some("--matrix-recover") {
+        let client = device.context("run --matrix-login to create a Matrix device first")?;
+        let key = env::var("MALTA_MATRIX_RECOVERY_KEY").context("set MALTA_MATRIX_RECOVERY_KEY")?;
+        client
+            .encryption()
+            .wait_for_e2ee_initialization_tasks()
+            .await;
+        client
+            .encryption()
+            .recovery()
+            .recover(key.trim())
+            .await
+            .context("recover the Matrix device using your recovery key")?;
+        println!("Recovered Matrix encryption keys for Malta.");
+        return Ok(());
+    }
+    let token = match &device {
+        Some(client) => client.access_token().context("the saved Matrix session has no access token")?,
+        None => env::var("MALTA_MATRIX_TOKEN").context("run --matrix-login to create a Matrix device or set MALTA_MATRIX_TOKEN for unencrypted rooms")?,
+    };
+    ensure!(!token.trim().is_empty(), "the Matrix access token is empty");
+    let matrix = Matrix::connect(homeserver.clone(), token, device)
         .await
         .context("authenticate to Matrix")?;
-    let store = Store::open(
-        &dir,
-        homeserver.as_str().trim_end_matches('/'),
-        &matrix.user,
-        relay,
-    )?;
+    let store = Store::open(&dir, server, &matrix.user, relay, lock)?;
     let program = if config.delta_rpc.components().count() > 1 {
         base.join(config.delta_rpc)
     } else {
@@ -150,6 +193,6 @@ async fn run() -> Result<()> {
     };
     let delta = Delta::spawn(&program, &dir.join("delta"))?;
     Bridge::new(matrix, delta, store, dir)
-        .run(interactive)
+        .run(mode.as_deref() != Some("--daemon"))
         .await
 }

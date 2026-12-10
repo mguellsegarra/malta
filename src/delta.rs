@@ -150,6 +150,8 @@ impl Delta {
         let mut child = Command::new(program)
             .env("DC_ACCOUNTS_PATH", accounts)
             .env_remove("MALTA_MATRIX_TOKEN")
+            .env_remove("MALTA_MATRIX_PASSWORD")
+            .env_remove("MALTA_MATRIX_RECOVERY_KEY")
             .env_remove("RUST_LOG")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

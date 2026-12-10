@@ -229,7 +229,7 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn open(dir: &Path, homeserver: &str, user: &str, relay: &str) -> Result<Self> {
+    pub fn lock(dir: &Path) -> Result<File> {
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -238,6 +238,10 @@ impl Store {
             .open(dir.join("malta.lock"))?;
         lock.try_lock()
             .context("the Malta data directory is already locked")?;
+        Ok(lock)
+    }
+
+    pub fn open(dir: &Path, homeserver: &str, user: &str, relay: &str, lock: File) -> Result<Self> {
         let path = dir.join("state.json");
         let state = match File::open(&path) {
             Ok(file) => {

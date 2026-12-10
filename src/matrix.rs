@@ -1,8 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::{Cursor, Read};
+use std::sync::Once;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use matrix_sdk::config::{SyncSettings, SyncToken};
+use matrix_sdk::deserialized_responses::TimelineEvent;
+use matrix_sdk::ruma::api::client::sync::sync_events::v3::Filter;
+use matrix_sdk::ruma::events::room::EncryptedFile;
+use matrix_sdk::ruma::presence::PresenceState;
+use matrix_sdk::ruma::serde::Raw;
+use matrix_sdk::ruma::{RoomId as MatrixRoomId, TransactionId};
+use matrix_sdk::store::StateStoreDataKey;
+use matrix_sdk_crypto::AttachmentDecryptor;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -11,8 +22,24 @@ use serde_json::{Value, json};
 use crate::state::Profile;
 
 const CLIENT: &[&str] = &["_matrix", "client", "v3"];
-const ROOM_EVENT_TYPES: &[&str] = &["m.room.message", "m.reaction", "m.room.redaction"];
+const ROOM_EVENT_TYPES: &[&str] = &[
+    "m.room.message",
+    "m.reaction",
+    "m.room.redaction",
+    "m.room.encrypted",
+];
 pub const MEDIA_LIMIT: usize = 20 * 1024 * 1024;
+
+pub fn init_tls() {
+    static TLS: Once = Once::new();
+    TLS.call_once(|| {
+        // Ring supports the 32-bit MIPS targets in the release build.
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .expect("install the rustls crypto provider");
+    });
+}
 
 #[derive(Clone)]
 pub struct Matrix {
@@ -20,6 +47,7 @@ pub struct Matrix {
     base: Url,
     token: String,
     pub user: String,
+    device: Option<matrix_sdk::Client>,
 }
 
 struct MatrixError {
@@ -44,6 +72,17 @@ impl fmt::Debug for MatrixError {
 }
 
 impl std::error::Error for MatrixError {}
+
+fn sdk_error(error: matrix_sdk::Error) -> anyhow::Error {
+    if let Some(api) = error.as_client_api_error() {
+        return MatrixError {
+            status: api.status_code,
+            code: None,
+        }
+        .into();
+    }
+    error.into()
+}
 
 fn response_status(error: &anyhow::Error) -> Option<StatusCode> {
     error
@@ -93,8 +132,11 @@ pub struct Event {
     pub redacts: Option<String>,
     #[serde(default)]
     pub content: Value,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub unsigned: Value,
+    pub origin_server_ts: Option<u64>,
+    #[serde(default)]
+    pub decrypted: bool,
 }
 
 fn message_event_type() -> String {
@@ -102,6 +144,12 @@ fn message_event_type() -> String {
 }
 
 impl Event {
+    fn from_sdk(event: TimelineEvent) -> Result<Self> {
+        let mut result: Self = serde_json::from_str(event.raw().json().get())?;
+        result.decrypted = event.encryption_info().is_some();
+        Ok(result)
+    }
+
     pub fn reply_target(&self) -> Option<&str> {
         let relation = &self.content["m.relates_to"];
         if relation["rel_type"] == "m.thread" && relation["is_falling_back"] == true {
@@ -231,10 +279,6 @@ impl Room {
         self.names.get(user).map_or(user, String::as_str)
     }
 
-    pub fn allows(&self, user: &str, direct: Option<&str>) -> bool {
-        !self.encrypted && direct.is_none_or(|peer| self.is_direct_between(user, peer))
-    }
-
     pub fn is_direct_between(&self, user: &str, peer: &str) -> bool {
         self.members.len() == 2 && self.members.contains(user) && self.members.contains(peer)
     }
@@ -247,6 +291,7 @@ impl Room {
 #[derive(Deserialize)]
 struct UserId {
     user_id: String,
+    device_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -270,7 +315,11 @@ pub fn text_field<'a>(content: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 impl Matrix {
-    pub async fn connect(base: Url, token: String) -> Result<Self> {
+    pub async fn connect(
+        base: Url,
+        token: String,
+        device: Option<matrix_sdk::Client>,
+    ) -> Result<Self> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(25))
@@ -281,10 +330,37 @@ impl Matrix {
             base,
             token,
             user: String::new(),
+            device,
         };
         let response: UserId = matrix.get(&["account", "whoami"]).await?;
+        if let Some(session) = matrix
+            .device
+            .as_ref()
+            .and_then(matrix_sdk::Client::session_meta)
+        {
+            ensure!(
+                response.user_id == session.user_id.as_str()
+                    && response.device_id.as_deref() == Some(session.device_id.as_str()),
+                "the Matrix access token belongs to a different device session"
+            );
+        }
         matrix.user = response.user_id;
         Ok(matrix)
+    }
+
+    pub fn supports_encryption(&self) -> bool {
+        self.device.is_some()
+    }
+
+    pub fn verification_console(&self) -> Option<crate::matrix_verification::VerificationConsole> {
+        self.device
+            .as_ref()
+            .map(crate::matrix_verification::VerificationConsole::watch)
+    }
+
+    pub fn allows(&self, room: &Room, direct: Option<&str>) -> bool {
+        (!room.encrypted || self.supports_encryption())
+            && direct.is_none_or(|peer| room.is_direct_between(&self.user, peer))
     }
 
     fn request(&self, method: Method, prefix: &[&str], path: &[&str]) -> RequestBuilder {
@@ -370,7 +446,7 @@ impl Matrix {
             "room": {
                 "timeline": {"limit": 0, "types": []},
                 "state": {"types": []},
-                "ephemeral": {"types": ["m.receipt"]},
+                "ephemeral": {"types": []},
                 "account_data": {"types": []}
             }
         })
@@ -527,26 +603,35 @@ impl Matrix {
         Ok(())
     }
 
-    fn sync_request(&self, since: Option<&str>, rooms: &[&str]) -> RequestBuilder {
-        let (rooms, wait, deadline) = if since.is_some() {
-            (rooms, "30000", Duration::from_secs(60))
-        } else {
-            // The first response only establishes a cursor.
-            (&[][..], "0", Duration::from_secs(120))
-        };
-        let filter = json!({
+    fn sync_filter(&self, since: Option<&str>, rooms: &[&str]) -> Value {
+        // The first response establishes a cursor without replaying room history.
+        let rooms = since.map_or(&[][..], |_| rooms);
+        let mut filter = json!({
             "presence": {"types": []},
             "account_data": {"types": []},
             "room": {
                 "rooms": rooms,
                 "include_leave": !rooms.is_empty(),
-                "timeline": {"types": ROOM_EVENT_TYPES, "limit": 100},
-                "state": {"types": []},
-                "ephemeral": {"types": []},
+                "timeline": {"limit": 100},
+                "ephemeral": {"types": ["m.receipt"]},
                 "account_data": {"types": []}
             }
-        })
-        .to_string();
+        });
+        if !self.supports_encryption() {
+            filter["room"]["state"] = json!({"types": []});
+            filter["room"]["timeline"]["types"] = json!(&ROOM_EVENT_TYPES[..3]);
+        }
+        // The SDK needs timeline state changes for key rotation and room encryption.
+        filter
+    }
+
+    fn sync_request(&self, since: Option<&str>, rooms: &[&str], long_poll: bool) -> RequestBuilder {
+        let (wait, deadline) = if since.is_some() && long_poll {
+            ("30000", Duration::from_secs(60))
+        } else {
+            ("0", Duration::from_secs(120))
+        };
+        let filter = self.sync_filter(since, rooms).to_string();
         let mut request = self
             .request(Method::GET, CLIENT, &["sync"])
             .timeout(deadline)
@@ -562,13 +647,16 @@ impl Matrix {
     }
 
     pub async fn sync(&self, since: Option<&str>, rooms: &[&str]) -> Result<Sync> {
-        let mut sync: Sync = Self::decode(self.sync_request(since, rooms))
-            .await
-            .context(if since.is_some() {
-                "incremental /sync"
-            } else {
-                "initial /sync"
-            })?;
+        let result = if let Some(device) = &self.device {
+            self.sync_device(device, since, rooms).await
+        } else {
+            Self::decode(self.sync_request(since, rooms, true)).await
+        };
+        let mut sync = result.context(if since.is_some() {
+            "incremental /sync"
+        } else {
+            "initial /sync"
+        })?;
         if let Some(since) = since {
             for room in rooms {
                 let Some(join) = sync.rooms.join.get_mut(*room) else {
@@ -592,6 +680,97 @@ impl Matrix {
         Ok(sync)
     }
 
+    async fn sync_device(
+        &self,
+        device: &matrix_sdk::Client,
+        since: Option<&str>,
+        rooms: &[&str],
+    ) -> Result<Sync> {
+        let full_state = since.is_some()
+            && rooms.iter().any(|id| {
+                MatrixRoomId::parse(*id)
+                    .ok()
+                    .and_then(|id| device.get_room(&id))
+                    .is_none_or(|room| room.encryption_state().is_unknown())
+            });
+        let sdk_cursor = device
+            .state_store()
+            .get_kv_data(StateStoreDataKey::SyncToken)
+            .await?
+            .and_then(|value| value.into_sync_token());
+        let filter = serde_json::from_value(self.sync_filter(since, rooms))?;
+        let reply = device
+            .sync_once(
+                SyncSettings::new()
+                    .filter(Filter::FilterDefinition(filter))
+                    .token(since.map_or(SyncToken::NoToken, SyncToken::from))
+                    .timeout(Duration::from_secs(if since.is_some() && !full_state {
+                        30
+                    } else {
+                        0
+                    }))
+                    .full_state(full_state)
+                    .set_presence(PresenceState::Offline),
+            )
+            .await?;
+        // The SDK can save its cursor before Malta saves its delivery queue. It
+        // suppresses replayed batches, so recover the corresponding wire events.
+        if since.is_some_and(|since| since != reply.next_batch)
+            && sdk_cursor.as_deref() == Some(&reply.next_batch)
+        {
+            let mut replay: Sync = Self::decode(self.sync_request(since, rooms, false)).await?;
+            ensure!(
+                replay.next_batch == reply.next_batch,
+                "Matrix sync advanced during replay"
+            );
+            for room in replay.rooms.join.values_mut() {
+                for event in &mut room.timeline.events {
+                    event.decrypted = false;
+                }
+            }
+            return Ok(replay);
+        }
+        let join = reply
+            .rooms
+            .joined
+            .into_iter()
+            .map(|(id, info)| {
+                let events = info
+                    .timeline
+                    .events
+                    .into_iter()
+                    .map(Event::from_sdk)
+                    .collect::<Result<_>>()?;
+                let ephemeral = info
+                    .ephemeral
+                    .iter()
+                    .map(|raw| serde_json::from_str(raw.json().get()))
+                    .collect::<serde_json::Result<_>>()?;
+                Ok((
+                    id.to_string(),
+                    JoinedRoom {
+                        timeline: Timeline {
+                            events,
+                            limited: info.timeline.limited,
+                            prev_batch: info.timeline.prev_batch,
+                        },
+                        ephemeral: Ephemeral { events: ephemeral },
+                    },
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let leave = reply
+            .rooms
+            .left
+            .into_keys()
+            .map(|id| (id.to_string(), Value::Null))
+            .collect();
+        Ok(Sync {
+            next_batch: reply.next_batch,
+            rooms: Rooms { join, leave },
+        })
+    }
+
     async fn gap(&self, room: &str, mut from: String, to: &str) -> Result<Vec<Event>> {
         #[derive(Deserialize)]
         struct Page {
@@ -612,7 +791,11 @@ impl Matrix {
                     ]),
             )
             .await?;
-            events.extend(page.chunk);
+            events.extend(page.chunk.into_iter().map(|mut event| {
+                // This pagination endpoint returns wire events, including ciphertext.
+                event.decrypted = false;
+                event
+            }));
             match page.end {
                 Some(end) if end != from => from = end,
                 Some(_) => bail!("Matrix returned a non-advancing pagination token"),
@@ -623,7 +806,55 @@ impl Matrix {
         Ok(events)
     }
 
-    pub async fn send(&self, room: &str, txn: &str, msg: &Value) -> Result<String> {
+    pub async fn decrypt(&self, room: &str, event: &Event) -> Result<Option<Event>> {
+        let room = self.device_room(room).await?;
+        let raw = Raw::from_json(serde_json::value::to_raw_value(event)?);
+        let event = room.decrypt_event(&raw, None).await?;
+        if event.encryption_info().is_none() {
+            return Ok(None);
+        }
+        Event::from_sdk(event).map(Some)
+    }
+
+    async fn device_room(&self, room: &str) -> Result<matrix_sdk::Room> {
+        let id = MatrixRoomId::parse(room)?;
+        let device = self
+            .device
+            .as_ref()
+            .context("run --matrix-login for encrypted Matrix rooms")?;
+        if let Some(room) = device.get_room(&id)
+            && room.state() == matrix_sdk::RoomState::Joined
+        {
+            return Ok(room);
+        }
+        // A newly linked, quiet room may be absent from the SDK's filtered
+        // sync cache. Confirm existing membership before loading it via join.
+        self.room(room).await?;
+        device.join_room_by_id(&id).await.map_err(sdk_error)
+    }
+
+    pub async fn send(
+        &self,
+        room: &str,
+        encrypted: bool,
+        txn: &str,
+        msg: &Value,
+    ) -> Result<String> {
+        if self.supports_encryption() {
+            let room = self.device_room(room).await?;
+            let sdk_encrypted = room.latest_encryption_state().await?.is_encrypted();
+            ensure!(
+                sdk_encrypted == encrypted,
+                "the Matrix room encryption state changed during the send"
+            );
+            let result = room
+                .send_raw("m.room.message", msg.clone())
+                .with_transaction_id(<&TransactionId>::from(txn))
+                .await
+                .map_err(sdk_error)?;
+            return Ok(result.response.event_id.to_string());
+        }
+        ensure!(!encrypted, "run --matrix-login for encrypted Matrix rooms");
         self.send_event(room, "m.room.message", txn, msg).await
     }
 
@@ -736,7 +967,54 @@ impl Matrix {
         Ok(Some(Media { bytes, mime }))
     }
 
-    pub async fn upload(&self, file: Media, name: &str) -> Result<Option<String>> {
+    pub async fn download_attachment(&self, event: &Event) -> Result<Option<Media>> {
+        if let Some(file) = event.content.get("file") {
+            let Ok(file) = serde_json::from_value::<EncryptedFile>(file.clone()) else {
+                return Ok(None);
+            };
+            let Some(media) = self.download(file.url.as_str()).await? else {
+                return Ok(None);
+            };
+            let mut input = Cursor::new(media.bytes);
+            let mut bytes = Vec::new();
+            let Ok(mut decryptor) = AttachmentDecryptor::new(&mut input, file.into()) else {
+                return Ok(None);
+            };
+            if decryptor.read_to_end(&mut bytes).is_err() {
+                return Ok(None);
+            }
+            let mime = text_field(&event.content["info"], "mimetype")
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            return Ok(Some(Media { bytes, mime }));
+        }
+        if let Some(uri) = text_field(&event.content, "url").filter(|_| !event.decrypted) {
+            return self.download(uri).await;
+        }
+        Ok(None)
+    }
+
+    pub async fn upload(
+        &self,
+        file: Media,
+        name: &str,
+        encrypted: bool,
+    ) -> Result<Option<(&'static str, Value)>> {
+        if encrypted {
+            let device = self
+                .device
+                .as_ref()
+                .context("run --matrix-login for encrypted Matrix rooms")?;
+            let mut source = Cursor::new(file.bytes);
+            let result = device
+                .upload_encrypted_file(&mut source)
+                .await
+                .map_err(sdk_error);
+            return match result {
+                Err(err) if unavailable_media(&err) => Ok(None),
+                result => Ok(Some(("file", serde_json::to_value(result?)?))),
+            };
+        }
         #[derive(Deserialize)]
         struct Upload {
             content_uri: String,
@@ -756,7 +1034,7 @@ impl Matrix {
             response.content_uri.starts_with("mxc://"),
             "invalid Matrix media URI"
         );
-        Ok(Some(response.content_uri))
+        Ok(Some(("url", json!(response.content_uri))))
     }
 
     pub fn local_alias(&self, localpart: &str) -> Result<String> {
@@ -860,7 +1138,15 @@ mod tests {
             names: BTreeMap::new(),
         };
         assert!(room.is_direct_between(user, peer));
-        assert!(!room.allows(user, Some(peer)));
+        init_tls();
+        let matrix = Matrix {
+            client: Client::new(),
+            base: Url::parse("https://matrix.example.org").unwrap(),
+            token: "test-token".into(),
+            user: user.into(),
+            device: None,
+        };
+        assert!(!matrix.allows(&room, Some(peer)));
         assert!(!room.is_direct_between(user, "@other:example.org"));
     }
 
@@ -894,14 +1180,16 @@ mod tests {
 
     #[test]
     fn sync_bootstraps_without_room_history_then_polls_selected_rooms() -> Result<()> {
+        init_tls();
         let matrix = Matrix {
             client: Client::new(),
             base: Url::parse("https://matrix.example.org")?,
             token: "test-token".into(),
             user: "@malta:example.org".into(),
+            device: None,
         };
         let room = "!bridge:example.org";
-        let initial = matrix.sync_request(None, &[room]).build()?;
+        let initial = matrix.sync_request(None, &[room], true).build()?;
         let initial_query: BTreeMap<_, _> = initial.url().query_pairs().into_owned().collect();
         let initial_filter: Value = serde_json::from_str(&initial_query["filter"])?;
         assert_eq!(initial_filter["room"]["rooms"], json!([]));
@@ -910,14 +1198,133 @@ mod tests {
         assert!(!initial_query.contains_key("since"));
         assert_eq!(initial.timeout(), Some(&Duration::from_secs(120)));
 
-        let next = matrix.sync_request(Some("cursor"), &[room]).build()?;
+        let next = matrix.sync_request(Some("cursor"), &[room], true).build()?;
         let next_query: BTreeMap<_, _> = next.url().query_pairs().into_owned().collect();
         let next_filter: Value = serde_json::from_str(&next_query["filter"])?;
         assert_eq!(next_filter["room"]["rooms"], json!([room]));
         assert_eq!(next_filter["room"]["include_leave"], true);
+        assert_eq!(
+            next_filter["room"]["ephemeral"]["types"],
+            json!(["m.receipt"])
+        );
         assert_eq!(next_query["since"], "cursor");
         assert_eq!(next_query["timeout"], "30000");
         assert_eq!(next.timeout(), Some(&Duration::from_secs(60)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a test homeserver with the bridge and peer accounts"]
+    async fn encrypted_dm_round_trip() -> Result<()> {
+        use crate::matrix_session::{self, Login};
+
+        init_tls();
+        let server = Url::parse(&std::env::var("MALTA_TEST_HOMESERVER")?)?;
+        let bridge_store = tempfile::tempdir()?;
+        let peer_store = tempfile::tempdir()?;
+        Login::start(&server, bridge_store.path(), Some(("bridge", "malta-test")))
+            .await?
+            .save(bridge_store.path())?;
+        Login::start(&server, peer_store.path(), Some(("peer", "malta-test")))
+            .await?
+            .save(peer_store.path())?;
+
+        async fn connect(server: &Url, store: &std::path::Path) -> Result<Matrix> {
+            let client = matrix_session::restore(server, store)
+                .await?
+                .context("test session missing")?;
+            Matrix::connect(
+                server.clone(),
+                client.access_token().context("test token missing")?,
+                Some(client),
+            )
+            .await
+        }
+
+        let bridge = connect(&server, bridge_store.path()).await?;
+        let peer = connect(&server, peer_store.path()).await?;
+        let bridge_cursor = bridge.sync(None, &[]).await?.next_batch;
+        let peer_cursor = peer.sync(None, &[]).await?.next_batch;
+        let room = peer
+            .device
+            .as_ref()
+            .unwrap()
+            .create_dm(&matrix_sdk::ruma::UserId::parse(&bridge.user)?)
+            .await?;
+        let id = room.room_id().as_str();
+        bridge.join(id).await?;
+        let peer_cursor = peer.sync(Some(&peer_cursor), &[id]).await?.next_batch;
+        let state = bridge.room(id).await?;
+        assert!(state.encrypted && bridge.allows(&state, Some(&peer.user)));
+
+        let text = json!({"msgtype": "m.text", "body": "This text stays encrypted on Matrix"});
+        let sent = bridge.send(id, true, "test-send", &text).await?;
+        let wire: Event = bridge.get(&["rooms", id, "event", &sent]).await?;
+        assert_eq!(wire.kind, "m.room.encrypted");
+        assert!(wire.content.get("body").is_none());
+        let sync = peer.sync(Some(&peer_cursor), &[id]).await?;
+        let message = sync.rooms.join[id]
+            .timeline
+            .events
+            .iter()
+            .find(|event| event.event_id == sent)
+            .context("peer did not receive the message")?;
+        assert!(message.decrypted);
+        assert_eq!(message.content["body"], text["body"]);
+
+        let (source, encrypted) = peer
+            .upload(
+                Media {
+                    bytes: b"attachment".to_vec(),
+                    mime: "text/plain".into(),
+                },
+                "note.txt",
+                true,
+            )
+            .await?
+            .context("encrypted upload missing")?;
+        assert_eq!(source, "file");
+        let ciphertext = peer
+            .download(text_field(&encrypted, "url").context("encrypted media URL missing")?)
+            .await?
+            .context("encrypted media missing")?;
+        assert_ne!(ciphertext.bytes, b"attachment");
+        let reply = json!({"msgtype": "m.file", "body": "note.txt", "file": encrypted, "info": {"mimetype": "text/plain"}, "m.relates_to": {"m.in_reply_to": {"event_id": sent}}});
+        let reply_id = peer.send(id, true, "test-reply", &reply).await?;
+        // Simulate an interruption after the SDK processed the response and
+        // before Malta could persist its delivery queue and cursor.
+        bridge.sync(Some(&bridge_cursor), &[id]).await?;
+        let id = id.to_owned();
+        drop(room);
+        drop(bridge);
+        let bridge = connect(&server, bridge_store.path()).await?;
+        let sync = bridge.sync(Some(&bridge_cursor), &[&id]).await?;
+        let reply = sync.rooms.join[&id]
+            .timeline
+            .events
+            .iter()
+            .find(|event| event.event_id == reply_id)
+            .context("restored device did not receive the reply")?;
+        let recovered;
+        let reply = if reply.decrypted {
+            reply
+        } else {
+            recovered = bridge
+                .decrypt(&id, reply)
+                .await?
+                .context("restored device was missing the room key")?;
+            &recovered
+        };
+        assert!(reply.decrypted);
+        assert_eq!(reply.reply_target(), Some(sent.as_str()));
+        assert_eq!(
+            bridge
+                .download_attachment(reply)
+                .await?
+                .context("attachment missing")?
+                .bytes,
+            b"attachment"
+        );
         Ok(())
     }
 }

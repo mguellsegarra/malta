@@ -17,6 +17,7 @@ use crate::delta::{Delta, Message, MessageResult};
 use crate::matrix::{
     self, Event, MEDIA_LIMIT, Matrix, Media, Room, Sync, strip_reply_fallback, text_field,
 };
+use crate::matrix_verification::VerificationConsole;
 use crate::state::{
     Close, LinkedMessage, MatrixReaction, MessageOrigin, MirroredReaction, Owner, Peer, Profile,
     Route, Store, latest_matrix_reaction,
@@ -35,7 +36,7 @@ const HELP: &str = "/help — show commands\n\
     /close <number> — stop bridging and remove the local Chatmail profile\n\
     /leave <number> — leave the Matrix room and remove the local Chatmail profile";
 
-const TERMINAL_HELP: &str = "/control — show the main Delta Chat invitation\n/quit — stop Malta";
+const TERMINAL_HELP: &str = "/control — show the main Delta Chat invitation\n/verify — accept a Matrix device verification request\n/quit — stop Malta";
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 struct Repl {
@@ -97,6 +98,9 @@ impl Bridge {
         self.initialize().await?;
         eprintln!("Malta is running for {}.", self.matrix.user);
         let mut repl = interactive.then(Repl::start);
+        let mut verification = repl
+            .as_ref()
+            .and_then(|_| self.matrix.verification_console());
         if let Some(repl) = &repl {
             println!("Type /help for commands.");
             repl.prompt()?;
@@ -155,6 +159,18 @@ impl Bridge {
                     continue;
                 }
                 _ = tick.tick() => {
+                    if let Some(verification) = &mut verification {
+                        match verification.update().await {
+                            Ok(Some(message)) => {
+                                println!("\n{message}");
+                                if let Some(repl) = &repl {
+                                    repl.prompt()?;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => self.report("Matrix verification", Err(err))?,
+                        }
+                    }
                     let refresh = profiles.elapsed() >= Duration::from_secs(60);
                     self.tick(refresh).await?;
                     if refresh {
@@ -173,7 +189,10 @@ impl Bridge {
                 return Ok(());
             };
             let line = line?;
-            if !self.terminal_command(line.trim()).await? {
+            if !self
+                .terminal_command(line.trim(), verification.as_mut())
+                .await?
+            {
                 return Ok(());
             }
             if let Some(repl) = &repl {
@@ -212,7 +231,11 @@ impl Bridge {
         Ok(())
     }
 
-    async fn terminal_command(&mut self, line: &str) -> Result<bool> {
+    async fn terminal_command(
+        &mut self,
+        line: &str,
+        verification: Option<&mut VerificationConsole>,
+    ) -> Result<bool> {
         if line.is_empty() {
             return Ok(true);
         }
@@ -223,6 +246,16 @@ impl Bridge {
             "control" => {
                 let result = self.show_control_invite().await;
                 self.report("control invitation", result)?;
+            }
+            "verify" | "verify yes" | "verify no" | "verify cancel" => {
+                if let Some(verification) = verification {
+                    match verification.command(command).await {
+                        Ok(message) => println!("{message}"),
+                        Err(err) => self.report("Matrix verification", Err(err))?,
+                    }
+                } else {
+                    println!("Run --matrix-login to create a Malta device first.");
+                }
             }
             _ => match self.command(&format!("/{command}")).await {
                 Ok(reply) => {
@@ -625,7 +658,10 @@ impl Bridge {
                 continue;
             }
             if room.encrypted {
-                return Ok(encrypted_room(id));
+                if !self.matrix.supports_encryption() {
+                    return Ok(encrypted_room(id));
+                }
+                return self.open(id, Some(user)).await;
             }
             if existing.is_none() {
                 existing = Some(id);
@@ -634,7 +670,7 @@ impl Bridge {
         match existing {
             Some(id) => self.open(id, Some(user)).await,
             None => Ok(format!(
-                "No existing Matrix DM with {user} is available to bridge. Use /open <room ID> to select a joined unencrypted room."
+                "No existing Matrix DM with {user} is available to bridge. Use /open <room ID> to select a joined room."
             )),
         }
     }
@@ -649,10 +685,10 @@ impl Bridge {
             }
             Err(err) => return Err(err),
         };
-        if room.encrypted {
+        if room.encrypted && !self.matrix.supports_encryption() {
             return Ok(encrypted_room(room_id));
         }
-        if !room.allows(&self.matrix.user, direct_user) {
+        if !self.matrix.allows(&room, direct_user) {
             return Ok("The Matrix direct chat’s participants changed.".to_owned());
         }
         if let Some(route) = self
@@ -701,7 +737,7 @@ impl Bridge {
             ));
         }
         let room = self.matrix.room(&route.room).await?;
-        if !room.allows(&self.matrix.user, route.direct_user.as_deref()) {
+        if !self.matrix.allows(&room, route.direct_user.as_deref()) {
             return Ok(
                 "This room can no longer be bridged. Use /chats to find and close it.".to_owned(),
             );
@@ -843,12 +879,15 @@ impl Bridge {
         let route = &self.store.state.routes[&shortcut];
         let room_id = route.room.clone();
         let room = self.matrix.room(&room_id).await?;
-        if !room.allows(&self.matrix.user, route.direct_user.as_deref()) {
+        if room.encrypted && !self.matrix.supports_encryption() {
+            bail!("{}", encrypted_room(&room_id));
+        }
+        if !self.matrix.allows(&room, route.direct_user.as_deref()) {
             return self.delta.send(account, peer.chat, json!({
                 "text": "Malta could not post this message because the Matrix room is encrypted or no longer a private direct chat."
             })).await;
         }
-        let mut content = self.delta_content(message).await?;
+        let mut content = self.delta_content(message, room.encrypted).await?;
         if let Some(target) = message
             .reply_target()
             .and_then(|id| route.matrix_message_id(id))
@@ -857,7 +896,11 @@ impl Bridge {
         }
         let txn = format!("{}{account}-{}", self.txn_prefix(), message.id);
         let id =
-            match self.matrix.send(&room_id, &txn, &content).await {
+            match self
+                .matrix
+                .send(&room_id, room.encrypted, &txn, &content)
+                .await
+            {
                 Err(err) if matrix::forbidden(&err) => {
                     return self.delta.send(account, peer.chat, json!({
                     "text": "The Matrix room does not allow this account to post messages."
@@ -883,7 +926,7 @@ impl Bridge {
         format!("malta-{}-", self.store.state.instance.simple())
     }
 
-    async fn delta_content(&self, message: &Message) -> Result<Value> {
+    async fn delta_content(&self, message: &Message, encrypted: bool) -> Result<Value> {
         if let Some(path) = &message.file {
             let fallback = if message.text.is_empty() {
                 "[Attachment unavailable]"
@@ -923,7 +966,7 @@ impl Bridge {
             } else {
                 &message.text
             };
-            let Some(url) = self
+            let Some((source, file)) = self
                 .matrix
                 .upload(
                     Media {
@@ -931,6 +974,7 @@ impl Bridge {
                         mime: mime.to_owned(),
                     },
                     name,
+                    encrypted,
                 )
                 .await?
             else {
@@ -939,10 +983,12 @@ impl Bridge {
                     "body": format!("{body}\n[The Matrix homeserver rejected the attachment]")
                 }));
             };
-            return Ok(json!({
+            let mut content = json!({
                 "msgtype": kind, "body": body, "filename": name,
-                "url": url, "info": {"mimetype": mime, "size": size}
-            }));
+                "info": {"mimetype": mime, "size": size}
+            });
+            content[source] = file;
+            return Ok(content);
         }
         let body = if message.text.is_empty() {
             "[Unsupported Delta Chat message]"
@@ -1016,7 +1062,7 @@ impl Bridge {
         }
         let room_id = route.room.clone();
         let room = self.matrix.room(&room_id).await?;
-        if !room.allows(&self.matrix.user, route.direct_user.as_deref()) {
+        if !self.matrix.allows(&room, route.direct_user.as_deref()) {
             bail!("bridging paused because room encryption or membership changed");
         }
         let peer = route.peer;
@@ -1027,11 +1073,31 @@ impl Bridge {
         if let Some(peer) = peer {
             let result = self.deliver_matrix_reads(shortcut, account, peer).await;
             self.report("Matrix read receipt", result)?;
-            for _ in 0..50 {
+            let pending = self.store.state.routes[&shortcut].pending.len().min(50);
+            let mut waiting_for_keys = false;
+            for _ in 0..pending {
                 let route = &self.store.state.routes[&shortcut];
-                let Some(event) = route.pending.front().cloned() else {
+                let Some(mut event) = route.pending.front().cloned() else {
                     break;
                 };
+                if event.kind == "m.room.encrypted"
+                    && event.unsigned.get("redacted_because").is_none()
+                {
+                    let Some(decrypted) = self.matrix.decrypt(&room_id, &event).await? else {
+                        // Keep ciphertext queued while the device waits for the room key.
+                        waiting_for_keys = true;
+                        let queue = &mut self
+                            .store
+                            .state
+                            .routes
+                            .get_mut(&shortcut)
+                            .context("chat missing")?
+                            .pending;
+                        queue.rotate_left(1);
+                        continue;
+                    };
+                    event = decrypted;
+                }
                 let sender = if event.sender == self.matrix.user {
                     Some("You on Matrix")
                 } else {
@@ -1041,7 +1107,10 @@ impl Bridge {
                         .then(|| room.sender_name(&event.sender))
                 };
                 match event.kind.as_str() {
-                    "m.room.message" if !route.messages.contains_key(&event.event_id) => {
+                    "m.room.message"
+                        if (!room.encrypted || event.decrypted)
+                            && !route.messages.contains_key(&event.event_id) =>
+                    {
                         let origin = if event.sender == self.matrix.user {
                             MessageOrigin::OwnMatrix
                         } else {
@@ -1078,6 +1147,11 @@ impl Bridge {
                     .pending
                     .pop_front();
                 self.store.save()?;
+            }
+            if waiting_for_keys && refresh {
+                eprintln!(
+                    "Matrix chat {shortcut} is waiting for room keys. To verify the Malta device, start verification in Element and use /verify in Malta’s terminal. Use --matrix-recover to restore backed-up keys."
+                );
             }
             self.deliver_delta_updates(shortcut, account, peer, &room_id)
                 .await?;
@@ -1471,10 +1545,7 @@ impl Bridge {
                     .await?
             }
             Some("m.image" | "m.video" | "m.audio" | "m.file") => {
-                let file = match text_field(content, "url") {
-                    Some(url) => self.matrix.download(url).await?,
-                    None => None,
-                };
+                let file = self.matrix.download_attachment(event).await?;
                 if let Some(file) = file {
                     let name = text_field(content, "filename").unwrap_or(body);
                     let name = if name.is_empty() { "attachment" } else { name };
@@ -1549,7 +1620,7 @@ fn is_peer(peer: Peer, message: &Message) -> bool {
 
 fn encrypted_room(room: &str) -> String {
     format!(
-        "Matrix room {room} uses end-to-end encryption. This Malta version requires an unencrypted Matrix room."
+        "Matrix room {room} uses end-to-end encryption. Stop Malta, run it once with --matrix-login, then start it again to bridge this room."
     )
 }
 
