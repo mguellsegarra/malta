@@ -2,32 +2,57 @@
 
 # Malta
 
-Read and reply to Matrix conversations from Delta Chat. Malta runs on your machine, connects to one Matrix account, and gives each bridged conversation its own Chatmail profile. Use the terminal to accept Matrix invites and set up chats. Once paired, you can also manage the bridge from Delta Chat.
+Read and reply to Matrix conversations from Delta Chat. Malta connects to one Matrix account and gives each bridged conversation its own Chatmail profile. This version bridges Matrix rooms with end-to-end encryption disabled.
 
-Malta bridges text and attachments in Matrix rooms with end-to-end encryption disabled. One Delta Chat profile owns the bridge, including when that profile uses multiple mail addresses.
+You'll need Rust 1.89 or later, a Matrix account, and the Delta Chat app. Download `deltachat-rpc-server` for your platform, give the binary that name, and put it on your `PATH`. [Chatmail Core releases](https://github.com/chatmail/core/releases)
 
-## Quick start
+## 1. Get your Matrix access token
 
-You'll need Rust 1.89 or later, a Matrix account and access token, the Delta Chat app, and a Chatmail relay. Install `deltachat-rpc-server` from the Chatmail Core releases and put it on your `PATH`. [Chatmail Core releases](https://github.com/chatmail/core/releases)
+In **Element Web or Element Desktop**, sign in to the Matrix account you want Malta to use. Go to **Settings → Help & About**. Note the **Homeserver** URL, then scroll to **Advanced → Access Token** and copy your token. Keep it private because it grants access to your Matrix account. [Element’s Help & About guide](https://docs.element.io/latest/element-support/element-webdesktop-client-settings/help-about/) · [Element’s access token instructions](https://docs.element.io/latest/element-support/frequently-asked-questions/#how-do-i-get-my-access-token)
 
-1. Build Malta and copy the example configuration.
+## 2. Configure and start Malta
 
-   ```sh
-   cargo build --locked --release
-   cp malta.example.toml malta.toml
-   ```
+From the repository directory, build Malta and copy the example configuration.
 
-2. Edit `malta.toml` with your Matrix homeserver URL and Chatmail relay hostname. Set `MALTA_MATRIX_TOKEN` in your shell and launch Malta. The setup guide shows where to find these values and how to enter the token.
+```sh
+cargo build --locked --release
+cp malta.example.toml malta.toml
+```
 
-   ```sh
-   ./target/release/malta malta.toml
-   ```
+Edit `malta.toml` with the HTTPS homeserver URL from Element and a Chatmail relay hostname. `nine.testrun.org` is one public relay. Use the hostname by itself, without `https://`. The `data_dir` setting below keeps Malta’s state beside the config file. Set `delta_rpc` to an absolute executable path if you installed the RPC server outside your `PATH`. [Public Chatmail relays](https://chatmail.at/relays)
 
-3. At the `malta>` prompt, run `/control` and scan the QR with Delta Chat. Then run `/open @someone:example.org` for an existing DM or `/open <room ID>` for a joined room. Open the returned invitation with the same Delta Chat profile.
+```toml
+matrix_homeserver = "https://matrix.example.org" # Replace with the URL from Element
+chatmail_domain = "nine.testrun.org"
+data_dir = "malta-data"
+# delta_rpc = "/usr/local/bin/deltachat-rpc-server"
+```
 
-Run `/help` for terminal commands. Use `/invites` and `/accept <room ID>` to join a room you've been invited to.
+In Bash or Zsh, run the following command, paste the token, and press Enter. The token is read silently and kept out of your shell history.
+
+```sh
+IFS= read -rs MALTA_MATRIX_TOKEN
+```
+
+Export the token and run Malta from that same shell.
+
+```sh
+export MALTA_MATRIX_TOKEN
+./target/release/malta malta.toml
+```
+
+Check the Matrix user ID printed at startup to confirm Malta is using the account you intended.
+
+## 3. Pair Delta Chat and open your first conversation
+
+1. At the `malta>` **terminal prompt**, run `/control`. Select the Delta Chat profile you want to use, then scan the printed QR or open the invitation link. The first profile to complete pairing becomes the bridge owner.
+2. In Delta Chat, open the new **Malta** conversation and send `/help` to see the available commands.
+3. **In that same Delta Chat conversation**, send `/open @alice:example.org` with the Matrix ID for an existing unencrypted DM. For a joined room, send `/rooms` to find its ID, then send `/open <room ID>` with that ID.
+4. Open the invitation Malta sends back using the same Delta Chat profile. The new Delta Chat conversation is where you read and send the Matrix messages. Try a short message in each direction.
+
+For an incoming Matrix room invitation, send `/invites` in the Malta chat and then `/accept <room ID>`. After joining, use `/open <room ID>` to bridge it.
 
 ## Documentation
 
-- [Setup and everyday use](doc/usage.md) covers configuration, pairing, and the command reference.
+- [Setup and everyday use](doc/usage.md) includes the command reference.
 - [How the bridge works](doc/operations.md) covers ownership, delivery, persistent state, and troubleshooting.
