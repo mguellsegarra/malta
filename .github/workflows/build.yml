@@ -46,7 +46,8 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
           - target: aarch64-apple-darwin
-            os: macos-15
+            # Cross-compile on Intel to avoid the separate Apple Silicon runner queue.
+            os: macos-15-intel
           - target: x86_64-pc-windows-msvc
             os: windows-2025
             archive: zip
@@ -100,7 +101,7 @@ jobs:
           cd "$build_dir"
           cargo +nightly build -Z build-std=std,panic_abort --release --target "$MALTA_TARGET"
 
-      - name: Smoke-test and package Unix binary
+      - name: Check and package Unix binary
         if: runner.os != 'Windows'
         shell: bash
         env:
@@ -110,6 +111,8 @@ jobs:
           binary_dir="target/$MALTA_TARGET/release"
           if [[ -n "$MALTA_EMULATOR" ]]; then
             "$MALTA_EMULATOR" -L "$MALTA_SYSROOT" "$binary_dir/malta" --help
+          elif [[ "$MALTA_TARGET" == aarch64-apple-darwin && "$RUNNER_ARCH" != ARM64 ]]; then
+            lipo -verify_arch arm64 "$binary_dir/malta"
           else
             "$binary_dir/malta" --help
           fi
@@ -154,6 +157,17 @@ jobs:
           if (( ${#archives[@]} != 8 )); then
             printf 'Expected eight release archives, found %s\n' "${#archives[@]}" >&2
             exit 1
+          fi
+          if published=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,assets --jq 'select(.isDraft == false) | .assets[].name') && [[ -n "$published" ]]; then
+            for archive in "${archives[@]}"; do
+              if ! grep -Fxq -- "${archive##*/}" <<< "$published"; then
+                printf 'Existing release is missing %s\n' "${archive##*/}" >&2
+                exit 1
+              fi
+            done
+            printf 'Release %s already has every platform archive\n' "$GITHUB_REF_NAME"
+            exit 0
           fi
           gh release create "$GITHUB_REF_NAME" "${archives[@]}" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
