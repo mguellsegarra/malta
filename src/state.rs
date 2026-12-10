@@ -86,6 +86,12 @@ pub struct MirroredReaction {
 }
 
 impl Route {
+    pub fn matrix_message_id(&self, delta_id: u32) -> Option<&str> {
+        self.messages
+            .iter()
+            .find_map(|(id, link)| (link.delta_id == delta_id).then_some(id.as_str()))
+    }
+
     pub fn remember_matrix_echo(&mut self, id: String) {
         if !self.matrix_echoes.contains(&id) {
             self.matrix_echoes.push_back(id);

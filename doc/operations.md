@@ -11,7 +11,8 @@ Each conversation has a separate Chatmail profile. A Matrix direct chat uses the
 ## Messages and privacy
 
 - The Matrix room must have end-to-end encryption disabled. The Delta Chat side uses encrypted one-to-one chats with the owner. Malta processes readable messages and stores queued Matrix messages on the machine where it runs.
-- Malta forwards text and attachments up to 20 MiB, subject to server limits. Reaction adds, changes, and removals sync in both directions for messages with saved bridge IDs. Chatmail supports one reaction per profile per message, so Delta Chat shows the latest active Matrix reaction. Removing it restores the previous active reaction, if any. Edits and historical imports are outside the current forwarding scope.
+- Malta forwards text and attachments up to 20 MiB, subject to server limits. Replies in either app stay attached to the original message when Malta has a saved link for it in that conversation. Older messages without a saved link receive replies as ordinary messages.
+- Reaction adds, changes, and removals sync in both directions for messages with saved bridge IDs. Chatmail supports one reaction per profile per message, so Delta Chat shows the latest active Matrix reaction. Removing it restores the previous active reaction, if any.
 - Pending messages and sync cursors are saved between runs. Malta uses Matrix transaction IDs when retrying Delta-to-Matrix sends. A crash immediately after enqueueing a Matrix-to-Delta message can cause that message to be sent again after restart.
 - Remote mailbox expiry follows the Chatmail relay’s pruning policy. `/close` removes the local profile for the conversation. Use `/leave` when you also want the Matrix account to leave the room.
 

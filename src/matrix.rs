@@ -102,6 +102,14 @@ fn message_event_type() -> String {
 }
 
 impl Event {
+    pub fn reply_target(&self) -> Option<&str> {
+        let relation = &self.content["m.relates_to"];
+        if relation["rel_type"] == "m.thread" && relation["is_falling_back"] == true {
+            return None;
+        }
+        text_field(&relation["m.in_reply_to"], "event_id")
+    }
+
     pub fn annotation(&self) -> Option<(&str, &str)> {
         let relation = &self.content["m.relates_to"];
         if relation["rel_type"] != "m.annotation" {
@@ -116,6 +124,24 @@ impl Event {
     pub fn redacted_event(&self) -> Option<&str> {
         text_field(&self.content, "redacts").or(self.redacts.as_deref())
     }
+}
+
+pub fn strip_reply_fallback(body: &str) -> &str {
+    // Older clients prefix the quoted block with an MXID, including for emotes.
+    if !body.starts_with("> <@") && !body.starts_with("> * <@") {
+        return body;
+    }
+    let mut remaining = body;
+    while let Some((line, rest)) = remaining.split_once('\n') {
+        if !line.starts_with("> ") {
+            break;
+        }
+        remaining = rest;
+    }
+    remaining
+        .strip_prefix("\r\n")
+        .or_else(|| remaining.strip_prefix('\n'))
+        .unwrap_or(body)
 }
 
 #[derive(Deserialize)]
@@ -702,6 +728,34 @@ impl Matrix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_matrix_reply_selects_the_parent_and_strips_only_legacy_fallback() -> Result<()> {
+        let mut reply: Event = serde_json::from_value(json!({
+            "type": "m.room.message", "event_id": "$reply", "sender": "@me:example.org",
+            "content": {
+                "m.relates_to": {"m.in_reply_to": {"event_id": "$parent"}},
+                "msgtype": "m.text"
+            }
+        }))?;
+        assert_eq!(reply.reply_target(), Some("$parent"));
+        assert_eq!(
+            strip_reply_fallback("> <@alice:example.org> hello\r\n> second line\r\n\r\nthanks"),
+            "thanks"
+        );
+        assert_eq!(
+            strip_reply_fallback("> * <@alice:example.org> waves\n\nhi"),
+            "hi"
+        );
+        assert_eq!(
+            strip_reply_fallback("> a deliberate quote\n\nmy message"),
+            "> a deliberate quote\n\nmy message"
+        );
+        reply.content["m.relates_to"]["rel_type"] = json!("m.thread");
+        reply.content["m.relates_to"]["is_falling_back"] = json!(true);
+        assert_eq!(reply.reply_target(), None);
+        Ok(())
+    }
 
     #[test]
     fn reactions_and_both_redaction_formats_preserve_the_event_target() -> Result<()> {

@@ -14,7 +14,9 @@ use tokio::time::{Instant, MissedTickBehavior};
 use uuid::Uuid;
 
 use crate::delta::{Delta, Message, MessageResult};
-use crate::matrix::{self, Event, MEDIA_LIMIT, Matrix, Media, Room, Sync, text_field};
+use crate::matrix::{
+    self, Event, MEDIA_LIMIT, Matrix, Media, Room, Sync, strip_reply_fallback, text_field,
+};
 use crate::state::{
     Close, LinkedMessage, MatrixReaction, MirroredReaction, Owner, Peer, Profile, Route, Store,
     latest_matrix_reaction,
@@ -832,7 +834,13 @@ impl Bridge {
                 "text": "Malta could not post this message because the Matrix room is encrypted or no longer a private direct chat."
             })).await;
         }
-        let content = self.delta_content(message).await?;
+        let mut content = self.delta_content(message).await?;
+        if let Some(target) = message
+            .reply_target()
+            .and_then(|id| route.matrix_message_id(id))
+        {
+            content["m.relates_to"] = json!({"m.in_reply_to": {"event_id": target}});
+        }
         let txn = format!("{}{account}-{}", self.txn_prefix(), message.id);
         let id =
             match self.matrix.send(&room_id, &txn, &content).await {
@@ -1024,8 +1032,12 @@ impl Bridge {
                 };
                 match event.kind.as_str() {
                     "m.room.message" if !route.messages.contains_key(&event.event_id) => {
+                        let reply_to = event
+                            .reply_target()
+                            .and_then(|id| route.messages.get(id))
+                            .map(|link| link.delta_id);
                         if let Some(id) = self
-                            .send_delta_message(account, peer.chat, &event, sender)
+                            .send_delta_message(account, peer.chat, &event, sender, reply_to)
                             .await?
                         {
                             self.store
@@ -1174,10 +1186,7 @@ impl Bridge {
         let mut changed = false;
         for (id, result) in self.delta.messages_by_ids(account, ids).await? {
             let route = &self.store.state.routes[&shortcut];
-            let matrix_id = route
-                .messages
-                .iter()
-                .find_map(|(event, link)| (link.delta_id == id).then(|| event.clone()));
+            let matrix_id = route.matrix_message_id(id).map(str::to_owned);
             let outcome = match (matrix_id, result) {
                 (Some(matrix_id), MessageResult::Message(message))
                     if message.chat_id == peer.chat =>
@@ -1332,22 +1341,33 @@ impl Bridge {
         chat: u32,
         event: &Event,
         sender: Option<&str>,
+        reply_to: Option<u32>,
     ) -> Result<Option<u32>> {
         let content = &event.content;
         if content["m.relates_to"]["rel_type"] == "m.replace" {
             return Ok(None);
         }
         let kind = text_field(content, "msgtype");
+        let quoted = self.delta_reply_target(account, chat, reply_to).await?;
         let body = content
             .get("body")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let body = if quoted.is_some() {
+            strip_reply_fallback(body)
+        } else {
+            body
+        };
         let prefix = sender.map_or_else(String::new, |name| format!("{name}: "));
         let text = format!("{prefix}{body}");
         let id = match kind {
             Some("m.text" | "m.notice" | "m.emote") if !body.is_empty() => {
                 self.delta
-                    .send_message(account, chat, json!({"text": text}))
+                    .send_message(
+                        account,
+                        chat,
+                        json!({"text": text, "quotedMessageId": quoted}),
+                    )
                     .await?
             }
             Some("m.image" | "m.video" | "m.audio" | "m.file") => {
@@ -1371,19 +1391,41 @@ impl Bridge {
                         text
                     };
                     self.delta.send_message(account, chat, json!({
-                        "text": caption, "file": file.path(), "filename": name, "viewtype": view
+                        "text": caption, "file": file.path(), "filename": name, "viewtype": view,
+                        "quotedMessageId": quoted
                     })).await?
                 } else {
                     let notice =
                         format!("{text}\n[Matrix attachment unavailable or larger than 20 MiB]");
                     self.delta
-                        .send_message(account, chat, json!({"text": notice.trim()}))
+                        .send_message(
+                            account,
+                            chat,
+                            json!({"text": notice.trim(), "quotedMessageId": quoted}),
+                        )
                         .await?
                 }
             }
             _ => return Ok(None),
         };
         Ok(Some(id))
+    }
+
+    async fn delta_reply_target(
+        &mut self,
+        account: u32,
+        chat: u32,
+        target: Option<u32>,
+    ) -> Result<Option<u32>> {
+        let Some(id) = target else {
+            return Ok(None);
+        };
+        let mut messages = self.delta.messages_by_ids(account, vec![id]).await?;
+        match messages.pop().context("Delta RPC omitted reply target")?.1 {
+            MessageResult::Message(message) => Ok((message.chat_id == chat).then_some(id)),
+            MessageResult::LoadingError { error } if error == "Message does not exist" => Ok(None),
+            MessageResult::LoadingError { error } => bail!("load Delta reply target: {error}"),
+        }
     }
 
     fn temp_file(&self, bytes: &[u8], name: &str) -> Result<NamedTempFile> {

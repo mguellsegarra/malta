@@ -38,6 +38,28 @@ pub struct Message {
     pub file_name: Option<String>,
     pub file_mime: Option<String>,
     pub reactions: Option<Reactions>,
+    quote: Option<MessageQuote>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind")]
+enum MessageQuote {
+    #[serde(rename_all = "camelCase")]
+    WithMessage { message_id: u32, chat_id: u32 },
+    #[serde(other)]
+    Other,
+}
+
+impl Message {
+    pub fn reply_target(&self) -> Option<u32> {
+        match self.quote {
+            Some(MessageQuote::WithMessage {
+                message_id,
+                chat_id,
+            }) if chat_id == self.chat_id => Some(message_id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -480,6 +502,20 @@ mod tests {
             .config(account, "last_msg_id", Some(&id.to_string()))
             .await?;
         assert!(delta.messages(account).await?.is_empty());
+        let reply_id = delta
+            .send_message(
+                account,
+                chat,
+                json!({
+                    "text": "offline reply", "quotedMessageId": msg_id
+                }),
+            )
+            .await?;
+        let replies = delta.messages_by_ids(account, vec![reply_id]).await?;
+        let [(_, MessageResult::Message(reply))] = replies.as_slice() else {
+            bail!("expected the saved reply");
+        };
+        assert_eq!(reply.reply_target(), Some(msg_id));
         delta.call::<()>("remove_account", json!([account])).await?;
         assert!(
             delta
