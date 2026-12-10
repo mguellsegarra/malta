@@ -1,0 +1,45 @@
+# How the bridge works
+
+## Accounts and ownership
+
+Malta acts as a Matrix client for the account identified by `MALTA_MATRIX_TOKEN`. Replies from Delta Chat appear in Matrix as messages from that account. For Chatmail, Malta starts a local `deltachat-rpc-server` child process and talks to it over standard I/O. [Matrix Client–Server API](https://spec.matrix.org/latest/client-server-api/) · [Chatmail RPC server](https://github.com/chatmail/core/tree/main/deltachat-rpc-server)
+
+The first Delta Chat profile to complete SecureJoin with Malta’s main chat becomes the owner. Malta stores a hash of the profile’s primary public key. When the owner joins a per-conversation chat, Malta checks for that same key. The owner can use several relay addresses on the same Delta Chat profile. A separate profile has its own key and cannot use the bridged conversations.
+
+Each conversation has a separate Chatmail profile. A Matrix direct chat uses the Matrix contact’s display name and avatar. A room uses its room name and avatar, and forwarded room messages identify their senders. Malta checks for profile updates periodically and Delta Chat receives them with subsequent messages.
+
+## Messages and privacy
+
+- The Matrix room must have end-to-end encryption disabled. The Delta Chat side uses encrypted one-to-one chats with the owner. Malta processes readable messages and stores queued Matrix messages on the machine where it runs.
+- Malta forwards text and attachments up to 20 MiB, subject to server limits. It handles new messages, with edits, reactions, and historical imports outside the current forwarding scope.
+- Pending messages and sync cursors are saved between runs. Malta uses Matrix transaction IDs when retrying Delta-to-Matrix sends. A crash immediately after enqueueing a Matrix-to-Delta message can cause that message to be sent again after restart.
+- Remote mailbox expiry follows the Chatmail relay’s pruning policy. `/close` removes the local profile for the conversation. Use `/leave` when you also want the Matrix account to leave the room.
+
+## Run without a terminal
+
+After pairing the main chat from the console, start Malta with the same configuration and token in daemon mode.
+
+```sh
+./target/release/malta --daemon malta.toml
+```
+
+Use the main Delta Chat conversation to manage the bridge in daemon mode. For a service manager, set `MALTA_MATRIX_TOKEN` in its environment, point it at the same configuration file, and capture Malta’s standard error output for troubleshooting.
+
+Keep the data directory between restarts. It contains the Chatmail account databases, the owner binding, room mappings, sync cursors, and queued messages. Use one Malta process per data directory. On Unix, Malta requires an owner-only data directory. Stop the daemon before copying it for backup.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Malta cannot start the RPC server | Run `deltachat-rpc-server --version` in the same shell. Check the executable’s permissions, `PATH`, or `delta_rpc`. |
+| Matrix authentication fails | Check the homeserver URL and that the token belongs to that account and is still valid. Restart Malta with the corrected environment. |
+| `/control` or `/invite` fails | Check Malta’s terminal output and verify the Chatmail relay hostname and its account registration support. Retry the command after correcting the issue. |
+| A chat is stuck waiting for setup | Use `/chats` and `/invite <number>`. Open the invitation from the Delta Chat profile that paired with the main chat. |
+| A Matrix room can be joined but not bridged | Check the room’s encryption setting and membership. For a direct chat Malta expects the Matrix account and its intended contact. |
+| An attachment arrives as a text notice | Check the file size and the homeserver’s media access and upload limits. |
+
+To exercise the offline RPC round trip, profile persistence, and identity across multiple relay addresses, install the RPC server and run:
+
+```sh
+cargo test --locked -- --include-ignored
+```

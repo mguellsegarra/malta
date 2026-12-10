@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title description">
+  <title id="title">Malta dM icon</title>
+  <desc id="description">A mint delta-shaped d and a white M inside square brackets on a dark chat bubble.</desc>
+  <path fill="#142725" d="M14 4h36a10 10 0 0 1 10 10v32a10 10 0 0 1-7 9.54V62l-8-6H14A10 10 0 0 1 4 46V14A10 10 0 0 1 14 4Z"/>
+  <g fill="none" stroke="#f4faf7" stroke-width="3.5">
+    <path d="M14.5 18.5H10v24h4.5m35-24H54v24h-4.5"/>
+    <path d="M35.5 39.5V23l5.5 7 5.5-7v16.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g fill="none" stroke="#7ee7d2" stroke-width="3.5" stroke-linecap="round">
+    <circle cx="23.5" cy="33.75" r="5.75"/>
+    <path d="M29.25 33.75v-9a5.25 5.25 0 0 0-5.25-5.25h-1.5"/>
+  </g>
+</svg>
