@@ -24,6 +24,7 @@ use crate::state::Profile;
 const CLIENT: &[&str] = &["_matrix", "client", "v3"];
 const ROOM_EVENT_TYPES: &[&str] = &[
     "m.room.message",
+    "m.sticker",
     "m.reaction",
     "m.room.redaction",
     "m.room.encrypted",
@@ -627,7 +628,7 @@ impl Matrix {
         });
         if !self.supports_encryption() {
             filter["room"]["state"] = json!({"types": []});
-            filter["room"]["timeline"]["types"] = json!(&ROOM_EVENT_TYPES[..3]);
+            filter["room"]["timeline"]["types"] = json!(&ROOM_EVENT_TYPES[..4]);
         }
         // The SDK needs timeline state changes for key rotation and room encryption.
         filter
@@ -846,7 +847,8 @@ impl Matrix {
         room: &str,
         encrypted: bool,
         txn: &str,
-        msg: &Value,
+        event_type: &str,
+        content: &Value,
     ) -> Result<String> {
         if self.supports_encryption() {
             let room = self.device_room(room).await?;
@@ -856,14 +858,14 @@ impl Matrix {
                 "the Matrix room encryption state changed during the send"
             );
             let result = room
-                .send_raw("m.room.message", msg.clone())
+                .send_raw(event_type, content.clone())
                 .with_transaction_id(<&TransactionId>::from(txn))
                 .await
                 .map_err(sdk_error)?;
             return Ok(result.response.event_id.to_string());
         }
         ensure!(!encrypted, "run --matrix-login for encrypted Matrix rooms");
-        self.send_event(room, "m.room.message", txn, msg).await
+        self.send_event(room, event_type, txn, content).await
     }
 
     pub async fn send_read_receipt(&self, room: &str, event: &str) -> Result<()> {
@@ -996,7 +998,10 @@ impl Matrix {
                 .to_owned();
             return Ok(Some(Media { bytes, mime }));
         }
-        if let Some(uri) = text_field(&event.content, "url").filter(|_| !event.decrypted) {
+        // A sticker selected from a pack can reference existing media in an encrypted event.
+        if let Some(uri) = text_field(&event.content, "url")
+            .filter(|_| !event.decrypted || event.kind == "m.sticker")
+        {
             return self.download(uri).await;
         }
         Ok(None)
@@ -1217,6 +1222,15 @@ mod tests {
             next_filter["room"]["ephemeral"]["types"],
             json!(["m.receipt"])
         );
+        assert_eq!(
+            next_filter["room"]["timeline"]["types"],
+            json!([
+                "m.room.message",
+                "m.sticker",
+                "m.reaction",
+                "m.room.redaction"
+            ])
+        );
         assert_eq!(next_query["since"], "cursor");
         assert_eq!(next_query["timeout"], "30000");
         assert_eq!(next.timeout(), Some(&Duration::from_secs(60)));
@@ -1268,7 +1282,9 @@ mod tests {
         assert!(state.encrypted && bridge.allows(&state, Some(&peer.user)));
 
         let text = json!({"msgtype": "m.text", "body": "This text stays encrypted on Matrix"});
-        let sent = bridge.send(id, true, "test-send", &text).await?;
+        let sent = bridge
+            .send(id, true, "test-send", "m.room.message", &text)
+            .await?;
         let wire: Event = bridge.get(&["rooms", id, "event", &sent]).await?;
         assert_eq!(wire.kind, "m.room.encrypted");
         assert!(wire.content.get("body").is_none());
@@ -1300,7 +1316,34 @@ mod tests {
             .context("encrypted media missing")?;
         assert_ne!(ciphertext.bytes, b"attachment");
         let reply = json!({"msgtype": "m.file", "body": "note.txt", "file": encrypted, "info": {"mimetype": "text/plain"}, "m.relates_to": {"m.in_reply_to": {"event_id": sent}}});
-        let reply_id = peer.send(id, true, "test-reply", &reply).await?;
+        let reply_id = peer
+            .send(id, true, "test-reply", "m.room.message", &reply)
+            .await?;
+        let sticker =
+            json!({"body": "A sticker", "file": encrypted, "info": {"mimetype": "image/png"}});
+        let sticker_id = peer
+            .send(id, true, "test-sticker", "m.sticker", &sticker)
+            .await?;
+        let wire: Event = peer.get(&["rooms", id, "event", &sticker_id]).await?;
+        assert_eq!(wire.kind, "m.room.encrypted");
+        assert!(wire.content.get("file").is_none());
+        let (source, url) = peer
+            .upload(
+                Media {
+                    bytes: b"pack image".to_vec(),
+                    mime: "image/png".into(),
+                },
+                "pack.png",
+                false,
+            )
+            .await?
+            .context("pack image upload missing")?;
+        assert_eq!(source, "url");
+        let pack_sticker =
+            json!({"body": "Pack sticker", "url": url, "info": {"mimetype": "image/png"}});
+        let pack_id = peer
+            .send(id, true, "test-pack", "m.sticker", &pack_sticker)
+            .await?;
         // Simulate an interruption after the SDK processed the response and
         // before Malta could persist its delivery queue and cursor.
         bridge.sync(Some(&bridge_cursor), &[id]).await?;
@@ -1309,32 +1352,44 @@ mod tests {
         drop(bridge);
         let bridge = connect(&server, bridge_store.path()).await?;
         let sync = bridge.sync(Some(&bridge_cursor), &[&id]).await?;
-        let reply = sync.rooms.join[&id]
-            .timeline
-            .events
-            .iter()
-            .find(|event| event.event_id == reply_id)
-            .context("restored device did not receive the reply")?;
-        let recovered;
-        let reply = if reply.decrypted {
-            reply
-        } else {
-            recovered = bridge
-                .decrypt(&id, reply)
-                .await?
-                .context("restored device was missing the room key")?;
-            &recovered
-        };
-        assert!(reply.decrypted);
-        assert_eq!(reply.reply_target(), Some(sent.as_str()));
-        assert_eq!(
-            bridge
-                .download_attachment(reply)
-                .await?
-                .context("attachment missing")?
-                .bytes,
-            b"attachment"
-        );
+        for (event_id, kind, expected, reply_to) in [
+            (
+                &reply_id,
+                "m.room.message",
+                b"attachment".as_slice(),
+                Some(sent.as_str()),
+            ),
+            (&sticker_id, "m.sticker", b"attachment".as_slice(), None),
+            (&pack_id, "m.sticker", b"pack image".as_slice(), None),
+        ] {
+            let event = sync.rooms.join[&id]
+                .timeline
+                .events
+                .iter()
+                .find(|event| &event.event_id == event_id)
+                .context("restored device did not receive the event")?;
+            let recovered;
+            let event = if event.decrypted {
+                event
+            } else {
+                recovered = bridge
+                    .decrypt(&id, event)
+                    .await?
+                    .context("missing room key")?;
+                &recovered
+            };
+            assert!(event.decrypted);
+            assert_eq!(event.kind, kind);
+            assert_eq!(event.reply_target(), reply_to);
+            assert_eq!(
+                bridge
+                    .download_attachment(event)
+                    .await?
+                    .context("attachment missing")?
+                    .bytes,
+                expected
+            );
+        }
         Ok(())
     }
 }

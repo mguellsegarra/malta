@@ -909,7 +909,7 @@ impl Bridge {
                 "text": "Malta could not post this message because the Matrix room is encrypted or no longer a private direct chat."
             })).await;
         }
-        let mut content = self.delta_content(message, room.encrypted).await?;
+        let (event_type, mut content) = self.delta_content(message, room.encrypted).await?;
         if let Some(target) = message
             .reply_target()
             .and_then(|id| route.matrix_message_id(id))
@@ -920,7 +920,7 @@ impl Bridge {
         let id =
             match self
                 .matrix
-                .send(&room_id, room.encrypted, &txn, &content)
+                .send(&room_id, room.encrypted, &txn, event_type, &content)
                 .await
             {
                 Err(err) if matrix::forbidden(&err) => {
@@ -948,7 +948,11 @@ impl Bridge {
         format!("malta-{}-", self.store.state.instance.simple())
     }
 
-    async fn delta_content(&self, message: &Message, encrypted: bool) -> Result<Value> {
+    async fn delta_content(
+        &self,
+        message: &Message,
+        encrypted: bool,
+    ) -> Result<(&'static str, Value)> {
         if let Some(path) = &message.file {
             let fallback = if message.text.is_empty() {
                 "[Attachment unavailable]"
@@ -958,7 +962,10 @@ impl Bridge {
             let file = match tokio::fs::File::open(path).await {
                 Ok(file) => file,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(json!({"msgtype": "m.text", "body": fallback}));
+                    return Ok((
+                        "m.room.message",
+                        json!({"msgtype": "m.text", "body": fallback}),
+                    ));
                 }
                 Err(err) => return Err(err.into()),
             };
@@ -967,15 +974,20 @@ impl Bridge {
                 .read_to_end(&mut bytes)
                 .await?;
             if bytes.len() > MEDIA_LIMIT {
-                return Ok(
+                return Ok((
+                    "m.room.message",
                     json!({"msgtype": "m.text", "body": format!("{fallback}\n[Attachment exceeds Malta’s 20 MiB limit]")}),
-                );
+                ));
             }
             let name = message.file_name.as_deref().unwrap_or("attachment");
-            let mime = message
+            let mut mime = message
                 .file_mime
                 .as_deref()
                 .unwrap_or("application/octet-stream");
+            let sticker = message.view_type == "Sticker";
+            if sticker && let Some(detected) = sticker_mime(&bytes) {
+                mime = detected;
+            }
             let kind = match mime.split_once('/').map(|(kind, _)| kind) {
                 Some("image") => "m.image",
                 Some("video") => "m.video",
@@ -1000,24 +1012,43 @@ impl Bridge {
                 )
                 .await?
             else {
-                return Ok(json!({
-                    "msgtype": "m.text",
-                    "body": format!("{body}\n[The Matrix homeserver rejected the attachment]")
-                }));
+                return Ok((
+                    "m.room.message",
+                    json!({
+                        "msgtype": "m.text",
+                        "body": format!("{body}\n[The Matrix homeserver rejected the attachment]")
+                    }),
+                ));
             };
+            if sticker && kind == "m.image" {
+                let mut info = json!({"mimetype": mime, "size": size});
+                if let (Some(w), Some(h)) = (message.dimensions_width, message.dimensions_height)
+                    && w > 0
+                    && h > 0
+                {
+                    info["w"] = json!(w);
+                    info["h"] = json!(h);
+                }
+                if source == "url" {
+                    info["thumbnail_url"] = file.clone();
+                }
+                let mut content = json!({"body": body, "info": info});
+                content[source] = file;
+                return Ok(("m.sticker", content));
+            }
             let mut content = json!({
                 "msgtype": kind, "body": body, "filename": name,
                 "info": {"mimetype": mime, "size": size}
             });
             content[source] = file;
-            return Ok(content);
+            return Ok(("m.room.message", content));
         }
         let body = if message.text.is_empty() {
             "[Unsupported Delta Chat message]"
         } else {
             &message.text
         };
-        Ok(json!({"msgtype": "m.text", "body": body}))
+        Ok(("m.room.message", json!({"msgtype": "m.text", "body": body})))
     }
 
     fn apply_matrix_sync(&mut self, mut sync: Sync) -> Result<()> {
@@ -1135,7 +1166,7 @@ impl Bridge {
                         )
                         .await?;
                     }
-                    "m.room.message"
+                    "m.room.message" | "m.sticker"
                         if (!room.encrypted || event.decrypted)
                             && !route.messages.contains_key(&event.event_id) =>
                     {
@@ -1642,7 +1673,12 @@ impl Bridge {
         if content["m.relates_to"]["rel_type"] == "m.replace" {
             return Ok(None);
         }
-        let kind = text_field(content, "msgtype");
+        let sticker = event.kind == "m.sticker";
+        let kind = if sticker {
+            Some("m.sticker")
+        } else {
+            text_field(content, "msgtype").filter(|kind| *kind != "m.sticker")
+        };
         let quoted = self.delta_reply_target(account, chat, reply_to).await?;
         let body = content
             .get("body")
@@ -1665,12 +1701,22 @@ impl Bridge {
                     )
                     .await?
             }
-            Some("m.image" | "m.video" | "m.audio" | "m.file") => {
+            Some("m.image" | "m.video" | "m.audio" | "m.file" | "m.sticker") => {
                 let file = self.matrix.download_attachment(event).await?;
                 if let Some(file) = file {
-                    let name = text_field(content, "filename").unwrap_or(body);
+                    let sticker_name = if sticker {
+                        sticker_filename(&file, content)
+                    } else {
+                        None
+                    };
+                    let name = if sticker {
+                        sticker_name.unwrap_or("sticker")
+                    } else {
+                        text_field(content, "filename").unwrap_or(body)
+                    };
                     let name = if name.is_empty() { "attachment" } else { name };
                     let view = match kind {
+                        Some("m.sticker") if sticker_name.is_some() => "Sticker",
                         Some("m.image") if file.mime.starts_with("image/") => "Image",
                         Some("m.video") if file.mime.starts_with("video/") => "Video",
                         Some("m.audio") if file.mime.starts_with("audio/") => "Audio",
@@ -1733,6 +1779,45 @@ impl Bridge {
         file.write_all(bytes)?;
         Ok(file)
     }
+}
+
+fn sticker_mime(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn sticker_filename(file: &Media, content: &Value) -> Option<&'static str> {
+    let filename = |mime: &str| match mime.split(';').next()?.trim() {
+        "image/png" | "image/apng" => Some("sticker.png"),
+        "image/jpeg" => Some("sticker.jpg"),
+        "image/gif" => Some("sticker.gif"),
+        "image/webp" => Some("sticker.webp"),
+        "image/avif" => Some("sticker.avif"),
+        _ => None,
+    };
+    sticker_mime(&file.bytes)
+        .and_then(filename)
+        .or_else(|| filename(&file.mime))
+        .or_else(|| text_field(&content["info"], "mimetype").and_then(filename))
 }
 
 fn is_peer(peer: Peer, message: &Message) -> bool {

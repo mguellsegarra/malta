@@ -41,6 +41,8 @@ pub struct Message {
     pub file: Option<String>,
     pub file_name: Option<String>,
     pub file_mime: Option<String>,
+    pub dimensions_width: Option<i32>,
+    pub dimensions_height: Option<i32>,
     pub reactions: Option<Reactions>,
     quote: Option<MessageQuote>,
 }
