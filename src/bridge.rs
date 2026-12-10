@@ -9,11 +9,12 @@ use serde_json::{Value, json};
 use tempfile::{Builder, NamedTempFile};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
 use uuid::Uuid;
 
 use crate::delta::{Delta, Message, MessageResult};
-use crate::matrix::{self, Event, MEDIA_LIMIT, Matrix, Media, Room, text_field};
+use crate::matrix::{self, Event, MEDIA_LIMIT, Matrix, Media, Room, Sync, text_field};
 use crate::state::{Close, Owner, Peer, Profile, Route, Store};
 
 const HELP: &str = "/help — show commands\n\
@@ -30,6 +31,7 @@ const HELP: &str = "/help — show commands\n\
     /leave <number> — leave the Matrix room and remove the local Chatmail profile";
 
 const TERMINAL_HELP: &str = "/control — show the main Delta Chat invitation\n/quit — stop Malta";
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 struct Repl {
     lines: mpsc::Receiver<io::Result<String>>,
@@ -94,11 +96,59 @@ impl Bridge {
             println!("Type /help for commands.");
             repl.prompt()?;
         }
-        let mut tick = tokio::time::interval(Duration::from_secs(3));
+        let mut tick = tokio::time::interval(POLL_INTERVAL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut profiles = Instant::now();
+        let mut sync_tasks = JoinSet::new();
+        let mut sync_scope = Vec::new();
+        let mut next_sync = Instant::now();
+        let mut retry_delay = POLL_INTERVAL;
         loop {
+            let scope: Vec<_> = self
+                .store
+                .state
+                .routes
+                .values()
+                .filter(|route| route.closing.is_none())
+                .map(|route| (route.shortcut, route.room.clone()))
+                .collect();
+            if scope != sync_scope {
+                sync_tasks.abort_all();
+                sync_scope = scope;
+                next_sync = Instant::now();
+            }
+            if sync_tasks.is_empty() && Instant::now() >= next_sync {
+                let scope = sync_scope.clone();
+                let matrix = self.matrix.clone();
+                let since = self.store.state.since.clone();
+                sync_tasks.spawn(async move {
+                    let rooms: Vec<_> = scope.iter().map(|(_, room)| room.as_str()).collect();
+                    let result = matrix.sync(since.as_deref(), &rooms).await;
+                    (scope, result)
+                });
+            }
             let line = tokio::select! {
+                Some(reply) = sync_tasks.join_next() => {
+                    match reply {
+                        Ok((scope, result)) if scope == sync_scope => {
+                            let result = result.and_then(|sync| self.apply_matrix_sync(sync));
+                            let delay = if result.is_ok() {
+                                retry_delay = POLL_INTERVAL;
+                                POLL_INTERVAL
+                            } else {
+                                let delay = retry_delay;
+                                retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
+                                delay
+                            };
+                            self.report(&format!("Matrix sync failed (retry in {}s)", delay.as_secs()), result)?;
+                            next_sync = Instant::now() + delay;
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.is_cancelled() => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                    continue;
+                }
                 _ = tick.tick() => {
                     let refresh = profiles.elapsed() >= Duration::from_secs(60);
                     self.tick(refresh).await?;
@@ -148,9 +198,6 @@ impl Bridge {
             };
             self.report(&format!("chat {shortcut}"), result)?;
         }
-
-        let result = self.sync_matrix().await;
-        self.report("Matrix sync", result)?;
 
         let shortcuts: Vec<u32> = self.store.state.routes.keys().copied().collect();
         for shortcut in shortcuts {
@@ -537,6 +584,11 @@ impl Bridge {
                         self.matrix.record_direct(&room, user).await?;
                         return Ok(room);
                     }
+                    Ok(info) if info.can_resume_direct_invite(&self.matrix.user, user) => {
+                        self.matrix.invite_direct(&room, user).await?;
+                        self.matrix.record_direct(&room, user).await?;
+                        return Ok(room);
+                    }
                     Ok(_) => {}
                     Err(err) if matrix::missing(&err) || matrix::forbidden(&err) => {}
                     Err(err) => return Err(err),
@@ -557,7 +609,28 @@ impl Bridge {
     }
 
     async fn create_direct(&self, alias_localpart: &str, user: &str) -> Result<String> {
-        let room = self.matrix.create_direct(alias_localpart, user).await?;
+        let room = match self.matrix.create_direct(alias_localpart).await {
+            Ok(room) => room,
+            Err(err) if matrix::creation_may_have_succeeded(&err) => {
+                let alias = self.matrix.local_alias(alias_localpart)?;
+                let Ok(room) = self.matrix.resolve(&alias).await else {
+                    return Err(err)
+                        .context("retry /open to resume with the same Matrix room alias");
+                };
+                let info = self.matrix.room(&room).await?;
+                if info.allows(&self.matrix.user, Some(user)) {
+                    self.matrix.record_direct(&room, user).await?;
+                    return Ok(room);
+                }
+                ensure!(
+                    info.can_resume_direct_invite(&self.matrix.user, user),
+                    "the saved Matrix room is unsuitable for a private direct invite"
+                );
+                room
+            }
+            Err(err) => return Err(err),
+        };
+        self.matrix.invite_direct(&room, user).await?;
         self.matrix.record_direct(&room, user).await?;
         Ok(room)
     }
@@ -640,15 +713,32 @@ impl Bridge {
             id
         };
         self.prepare_account(account, None).await?;
-        self.refresh_profile(shortcut, account, &room).await?;
+        let profile_result = self.refresh_profile(shortcut, account, &room).await;
+        let route = &self.store.state.routes[&shortcut];
+        let name = route.profile.as_ref().map_or_else(
+            || {
+                route
+                    .direct_user
+                    .as_deref()
+                    .map_or(room.profile.name.as_str(), |user| room.sender_name(user))
+            },
+            |profile| profile.name.as_str(),
+        );
+        if let Err(err) = profile_result {
+            if !matrix::gateway_failed(&err) {
+                return Err(err);
+            }
+            eprintln!("Could not refresh the Matrix profile for chat {shortcut}. {err:#}");
+            if route.profile.is_none() {
+                self.delta
+                    .config(account, "displayname", Some(name))
+                    .await?;
+            }
+        }
         let qr = self.delta.qr(account).await?;
-        let name = self.store.state.routes[&shortcut]
-            .profile
-            .as_ref()
-            .context("chat profile missing")?;
         Ok(format!(
             "Chat {shortcut} — {}\n\nOpen this invitation in the Delta Chat profile that owns the main chat:\n{qr}",
-            name.name
+            name
         ))
     }
 
@@ -686,7 +776,11 @@ impl Bridge {
         }
         if previous.is_none_or(|old| old.avatar != profile.avatar) {
             let avatar = match &profile.avatar {
-                Some(uri) => self.matrix.download(uri).await?,
+                Some(uri) => self
+                    .matrix
+                    .download(uri)
+                    .await
+                    .context("download Matrix profile avatar")?,
                 None => None,
             };
             let file = avatar
@@ -848,14 +942,13 @@ impl Bridge {
         Ok(json!({"msgtype": "m.text", "body": body}))
     }
 
-    async fn sync_matrix(&mut self) -> Result<()> {
-        let sync = self.matrix.sync(self.store.state.since.as_deref()).await?;
+    fn apply_matrix_sync(&mut self, mut sync: Sync) -> Result<()> {
         if self.store.state.since.as_ref() == Some(&sync.next_batch) {
             return Ok(());
         }
         let mut batches = Vec::new();
         let prefix = self.txn_prefix();
-        if let Some(since) = &self.store.state.since {
+        if self.store.state.since.is_some() {
             for (&shortcut, route) in &self.store.state.routes {
                 if route.closing.is_some() {
                     continue;
@@ -864,20 +957,10 @@ impl Bridge {
                     batches.push((shortcut, None));
                     continue;
                 }
-                let Some(join) = sync.rooms.join.get(&route.room) else {
+                let Some(join) = sync.rooms.join.remove(&route.room) else {
                     continue;
                 };
-                let timeline = &join.timeline;
-                let mut events = if timeline.limited {
-                    let start = timeline
-                        .prev_batch
-                        .clone()
-                        .context("Matrix timeline omitted its pagination token")?;
-                    self.matrix.gap(&route.room, start, since).await?
-                } else {
-                    Vec::new()
-                };
-                events.extend(timeline.events.iter().cloned());
+                let mut events = join.timeline.events;
                 let mut seen: BTreeSet<String> = route
                     .pending
                     .iter()

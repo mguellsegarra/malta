@@ -14,6 +14,7 @@ const CLIENT: &[&str] = &["_matrix", "client", "v3"];
 const MESSAGE_FILTER: &str = r#"{"types":["m.room.message"]}"#;
 pub const MEDIA_LIMIT: usize = 20 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct Matrix {
     client: Client,
     base: Url,
@@ -73,6 +74,25 @@ pub fn forbidden(error: &anyhow::Error) -> bool {
     response_status(error) == Some(StatusCode::FORBIDDEN)
 }
 
+pub fn gateway_failed(error: &anyhow::Error) -> bool {
+    matches!(
+        response_status(error),
+        Some(
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        )
+    )
+}
+
+pub fn creation_may_have_succeeded(error: &anyhow::Error) -> bool {
+    gateway_failed(error)
+        || error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+        || error
+            .downcast_ref::<MatrixError>()
+            .is_some_and(|err| err.code.as_deref() == Some("M_ROOM_IN_USE"))
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Event {
     pub event_id: String,
@@ -124,6 +144,7 @@ struct StateEvent {
 pub struct Room {
     pub encrypted: bool,
     pub profile: Profile,
+    invite_only: bool,
     members: BTreeSet<String>,
     names: BTreeMap<String, String>,
 }
@@ -136,12 +157,18 @@ impl Room {
     pub fn allows(&self, user: &str, direct: Option<&str>) -> bool {
         !self.encrypted
             && direct.is_none_or(|peer| {
-                self.members.contains(peer)
-                    && self
-                        .members
-                        .iter()
-                        .all(|member| member == user || member == peer)
+                self.members.contains(peer) && self.has_only_dm_members(user, peer)
             })
+    }
+
+    pub fn can_resume_direct_invite(&self, user: &str, peer: &str) -> bool {
+        !self.encrypted && self.invite_only && self.has_only_dm_members(user, peer)
+    }
+
+    fn has_only_dm_members(&self, user: &str, peer: &str) -> bool {
+        self.members
+            .iter()
+            .all(|member| member == user || member == peer)
     }
 }
 
@@ -198,7 +225,7 @@ impl Matrix {
     }
 
     async fn checked(request: RequestBuilder) -> Result<Response> {
-        let response = request.send().await?;
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if response.status().is_success() {
             return Ok(response);
         }
@@ -212,11 +239,20 @@ impl Matrix {
     }
 
     async fn decode<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
-        Ok(Self::checked(request).await?.json().await?)
+        Ok(Self::checked(request)
+            .await?
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)?)
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &[&str]) -> Result<T> {
-        Self::decode(self.request(Method::GET, CLIENT, path)).await
+        let result = Self::decode(self.request(Method::GET, CLIENT, path)).await;
+        if result.as_ref().is_err_and(gateway_failed) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            return Self::decode(self.request(Method::GET, CLIENT, path)).await;
+        }
+        result
     }
 
     async fn put<T: DeserializeOwned>(&self, path: &[&str], body: &Value) -> Result<T> {
@@ -325,9 +361,13 @@ impl Matrix {
     }
 
     pub async fn room(&self, id: &str) -> Result<Room> {
-        let events: Vec<StateEvent> = self.get(&["rooms", id, "state"]).await?;
+        let events: Vec<StateEvent> = self
+            .get(&["rooms", id, "state"])
+            .await
+            .context("read Matrix room state")?;
         let mut room = Room {
             encrypted: false,
+            invite_only: false,
             profile: Profile {
                 name: id.to_owned(),
                 avatar: None,
@@ -341,6 +381,9 @@ impl Matrix {
         for event in events {
             match event.kind.as_str() {
                 "m.room.encryption" if event.state_key.is_empty() => room.encrypted = true,
+                "m.room.join_rules" if event.state_key.is_empty() => {
+                    room.invite_only = text_field(&event.content, "join_rule") == Some("invite");
+                }
                 "m.room.name" => name = text_field(&event.content, "name").map(str::to_owned),
                 "m.room.canonical_alias" => {
                     alias = text_field(&event.content, "alias").map(str::to_owned)
@@ -383,7 +426,7 @@ impl Matrix {
                 displayname: None,
                 avatar_url: None,
             },
-            Err(err) => return Err(err),
+            Err(err) => return Err(err).context("read Matrix user profile"),
         };
         Ok(Profile {
             name: info
@@ -400,7 +443,7 @@ impl Matrix {
             .await
         {
             Err(err) if missing(&err) => Ok(BTreeMap::new()),
-            result => result,
+            result => result.context("read Matrix direct-chat list"),
         }
     }
 
@@ -414,31 +457,44 @@ impl Matrix {
                     &["user", &self.user, "account_data", "m.direct"],
                     &json!(mapping),
                 )
-                .await?;
+                .await
+                .context("save Matrix direct-chat mapping")?;
         }
         Ok(())
     }
 
-    pub async fn create_direct(&self, alias_localpart: &str, user: &str) -> Result<String> {
+    pub async fn create_direct(&self, alias_localpart: &str) -> Result<String> {
         let response: RoomId = self
             .post(
                 &["createRoom"],
                 &json!({
                     "visibility": "private",
                     "preset": "private_chat",
-                    "is_direct": true,
-                    "invite": [user],
                     "room_alias_name": alias_localpart,
                 }),
             )
-            .await?;
+            .await
+            .context("create private Matrix room")?;
         Ok(response.room_id)
+    }
+
+    pub async fn invite_direct(&self, room: &str, user: &str) -> Result<()> {
+        // Write the membership state so the invitee can identify the room as a DM.
+        let _: Value = self
+            .put(
+                &["rooms", room, "state", "m.room.member", user],
+                &json!({"membership": "invite", "is_direct": true}),
+            )
+            .await
+            .context("invite Matrix user to the saved room")?;
+        Ok(())
     }
 
     pub async fn resolve(&self, alias: &str) -> Result<String> {
         Ok(self
             .get::<RoomId>(&["directory", "room", alias])
-            .await?
+            .await
+            .context("look up the saved Matrix room alias")?
             .room_id)
     }
 
@@ -454,32 +510,72 @@ impl Matrix {
         Ok(())
     }
 
-    pub async fn sync(&self, since: Option<&str>) -> Result<Sync> {
-        let limit = if since.is_some() { 100 } else { 1 };
+    fn sync_request(&self, since: Option<&str>, rooms: &[&str]) -> RequestBuilder {
+        let (rooms, wait, deadline) = if since.is_some() {
+            (rooms, "30000", Duration::from_secs(60))
+        } else {
+            // The first response only establishes a cursor.
+            (&[][..], "0", Duration::from_secs(120))
+        };
         let filter = json!({
             "presence": {"types": []},
             "account_data": {"types": []},
             "room": {
-                "include_leave": true,
-                "timeline": {"types": ["m.room.message"], "limit": limit},
+                "rooms": rooms,
+                "include_leave": !rooms.is_empty(),
+                "timeline": {"types": ["m.room.message"], "limit": 100},
                 "state": {"types": []},
                 "ephemeral": {"types": []},
                 "account_data": {"types": []}
             }
         })
         .to_string();
-        let mut request = self.request(Method::GET, CLIENT, &["sync"]).query(&[
-            ("timeout", "0"),
-            ("set_presence", "offline"),
-            ("filter", &filter),
-        ]);
+        let mut request = self
+            .request(Method::GET, CLIENT, &["sync"])
+            .timeout(deadline)
+            .query(&[
+                ("timeout", wait),
+                ("set_presence", "offline"),
+                ("filter", &filter),
+            ]);
         if let Some(since) = since {
             request = request.query(&[("since", since)]);
         }
-        Self::decode(request).await
+        request
     }
 
-    pub async fn gap(&self, room: &str, mut from: String, to: &str) -> Result<Vec<Event>> {
+    pub async fn sync(&self, since: Option<&str>, rooms: &[&str]) -> Result<Sync> {
+        let mut sync: Sync = Self::decode(self.sync_request(since, rooms))
+            .await
+            .context(if since.is_some() {
+                "incremental /sync"
+            } else {
+                "initial /sync"
+            })?;
+        if let Some(since) = since {
+            for room in rooms {
+                let Some(join) = sync.rooms.join.get_mut(*room) else {
+                    continue;
+                };
+                let timeline = &mut join.timeline;
+                if timeline.limited {
+                    let start = timeline
+                        .prev_batch
+                        .take()
+                        .context("Matrix timeline omitted its pagination token")?;
+                    let mut gap = self
+                        .gap(room, start, since)
+                        .await
+                        .context("fill Matrix timeline gap")?;
+                    gap.append(&mut timeline.events);
+                    timeline.events = gap;
+                }
+            }
+        }
+        Ok(sync)
+    }
+
+    async fn gap(&self, room: &str, mut from: String, to: &str) -> Result<Vec<Event>> {
         #[derive(Deserialize)]
         struct Page {
             chunk: Vec<Event>,
@@ -603,5 +699,79 @@ impl Matrix {
             .split_once(':')
             .context("invalid Matrix user ID")?;
         Ok(format!("#{localpart}:{server}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_private_dm_can_resume_after_room_creation_without_an_invite() {
+        let user = "@malta:example.org";
+        let peer = "@peer:elsewhere.example";
+        let mut room = Room {
+            encrypted: false,
+            invite_only: true,
+            profile: Profile {
+                name: String::new(),
+                avatar: None,
+            },
+            members: BTreeSet::from([user.to_owned()]),
+            names: BTreeMap::new(),
+        };
+        assert!(room.can_resume_direct_invite(user, peer));
+        assert!(!room.allows(user, Some(peer)));
+        room.members.insert(peer.to_owned());
+        assert!(room.allows(user, Some(peer)));
+        room.members.insert("@other:example.org".to_owned());
+        assert!(!room.can_resume_direct_invite(user, peer));
+        room.members.remove("@other:example.org");
+        room.invite_only = false;
+        assert!(!room.can_resume_direct_invite(user, peer));
+        room.invite_only = true;
+        room.encrypted = true;
+        assert!(!room.can_resume_direct_invite(user, peer));
+    }
+
+    #[test]
+    fn gateway_status_survives_operation_context() {
+        let error = anyhow::Error::new(MatrixError {
+            status: StatusCode::BAD_GATEWAY,
+            code: None,
+        })
+        .context("create private Matrix room");
+        assert!(gateway_failed(&error));
+        assert!(creation_may_have_succeeded(&error));
+        assert!(!missing(&error));
+    }
+
+    #[test]
+    fn sync_bootstraps_without_room_history_then_polls_selected_rooms() -> Result<()> {
+        let matrix = Matrix {
+            client: Client::new(),
+            base: Url::parse("https://matrix.example.org")?,
+            token: "test-token".into(),
+            user: "@malta:example.org".into(),
+        };
+        let room = "!bridge:example.org";
+        let initial = matrix.sync_request(None, &[room]).build()?;
+        let initial_query: BTreeMap<_, _> = initial.url().query_pairs().into_owned().collect();
+        let initial_filter: Value = serde_json::from_str(&initial_query["filter"])?;
+        assert_eq!(initial_filter["room"]["rooms"], json!([]));
+        assert_eq!(initial_filter["room"]["include_leave"], false);
+        assert_eq!(initial_query["timeout"], "0");
+        assert!(!initial_query.contains_key("since"));
+        assert_eq!(initial.timeout(), Some(&Duration::from_secs(120)));
+
+        let next = matrix.sync_request(Some("cursor"), &[room]).build()?;
+        let next_query: BTreeMap<_, _> = next.url().query_pairs().into_owned().collect();
+        let next_filter: Value = serde_json::from_str(&next_query["filter"])?;
+        assert_eq!(next_filter["room"]["rooms"], json!([room]));
+        assert_eq!(next_filter["room"]["include_leave"], true);
+        assert_eq!(next_query["since"], "cursor");
+        assert_eq!(next_query["timeout"], "30000");
+        assert_eq!(next.timeout(), Some(&Duration::from_secs(60)));
+        Ok(())
     }
 }
