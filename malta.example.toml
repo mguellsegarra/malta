@@ -1,0 +1,6 @@
+matrix_homeserver = "https://matrix.example.org"
+chatmail_domain = "chat.example.org"
+# Relative paths are resolved relative to this configuration file.
+data_dir = "malta-data"
+# Optional path to the executable. Defaults to looking it up on PATH.
+# delta_rpc = "/usr/local/bin/deltachat-rpc-server"
