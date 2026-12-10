@@ -3,6 +3,7 @@ name: Build binaries
 'on':
   push:
     branches: [main]
+    tags: ['[0-9]*']
   pull_request:
   workflow_dispatch:
 
@@ -128,3 +129,31 @@ jobs:
           path: ${{ env.MALTA_ARCHIVE }}
           archive: false
           if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: malta-*
+          path: release
+          merge-multiple: true
+
+      - name: Publish all platform archives
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          archives=(release/malta-*.tar.gz release/malta-*.zip)
+          if (( ${#archives[@]} != 8 )); then
+            printf 'Expected eight release archives, found %s\n' "${#archives[@]}" >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" "${archives[@]}" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

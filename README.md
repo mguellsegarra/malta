@@ -51,9 +51,9 @@ The setup guide also covers password sign-in, `MALTA_MATRIX_TOKEN` for unencrypt
 
 For an incoming Matrix room invitation, send `/invites` in the Malta chat and then `/accept <room ID>`. After joining, use `/open <room ID>` to bridge it.
 
-## CI binaries
+## Prebuilt binaries
 
-On GitHub, open **Actions → Build binaries**, select a run, and download the artifact for your platform. Each archive contains the Malta executable and `malta.example.toml`. Download `deltachat-rpc-server` separately. [Build workflow](.github/workflows/build.yml)
+Download the archive for your platform from GitHub Releases. Development builds are available under **Actions → Build binaries**. Each archive contains the Malta executable and `malta.example.toml`. Download `deltachat-rpc-server` separately. [GitHub Releases](https://github.com/trufae/malta/releases) · [Build workflow](.github/workflows/build.yml)
 
 - **Linux (glibc)** includes x64, ARMv7 hard-float, ARM64, and both byte orders of 32-bit MIPS.
 - **macOS** includes Apple Silicon.
