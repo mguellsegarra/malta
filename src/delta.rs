@@ -19,7 +19,7 @@ pub struct Delta {
     output: Lines<BufReader<ChildStdout>>,
     sequence: u64,
     event_request: Option<u64>,
-    invites: VecDeque<(u32, u32, u32)>,
+    events: DeltaEvents,
     failed: bool,
 }
 
@@ -37,6 +37,35 @@ pub struct Message {
     pub file: Option<String>,
     pub file_name: Option<String>,
     pub file_mime: Option<String>,
+    pub reactions: Option<Reactions>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reactions {
+    reactions_by_contact: BTreeMap<String, Vec<String>>,
+}
+
+impl Reactions {
+    pub fn by_contact(&self, contact: u32) -> Option<&str> {
+        self.reactions_by_contact
+            .get(&contact.to_string())?
+            .first()
+            .map(String::as_str)
+    }
+}
+
+#[derive(Default)]
+pub struct DeltaEvents {
+    pub invites: VecDeque<(u32, u32, u32)>,
+    pub reactions: Vec<ReactionChange>,
+}
+
+pub struct ReactionChange {
+    pub account: u32,
+    pub chat: u32,
+    pub message: u32,
+    pub contact: u32,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +91,12 @@ enum EventKind {
         chat_type: String,
         contact_id: u32,
         progress: u16,
+    },
+    #[serde(rename_all = "camelCase")]
+    ReactionsChanged {
+        chat_id: u32,
+        msg_id: u32,
+        contact_id: u32,
     },
     #[serde(other)]
     Other,
@@ -94,7 +129,7 @@ impl Delta {
             output,
             sequence: 0,
             event_request: None,
-            invites: VecDeque::new(),
+            events: DeltaEvents::default(),
             failed: false,
         })
     }
@@ -158,31 +193,43 @@ impl Delta {
 
     fn record_events(&mut self, result: Value) -> Result<()> {
         for event in serde_json::from_value::<Vec<Event>>(result)? {
-            if let EventKind::SecurejoinInviterProgress {
-                chat_id,
-                chat_type,
-                contact_id,
-                progress: 1000,
-            } = event.event
-                && chat_type == "Single"
-                && chat_id > 9
-                && contact_id > 9
-            {
-                self.invites
-                    .push_back((event.context_id, chat_id, contact_id));
+            match event.event {
+                EventKind::SecurejoinInviterProgress {
+                    chat_id,
+                    chat_type,
+                    contact_id,
+                    progress: 1000,
+                } if chat_type == "Single" && chat_id > 9 && contact_id > 9 => {
+                    self.events
+                        .invites
+                        .push_back((event.context_id, chat_id, contact_id));
+                }
+                EventKind::ReactionsChanged {
+                    chat_id,
+                    msg_id,
+                    contact_id,
+                } if contact_id > 9 => {
+                    self.events.reactions.push(ReactionChange {
+                        account: event.context_id,
+                        chat: chat_id,
+                        message: msg_id,
+                        contact: contact_id,
+                    });
+                }
+                _ => {}
             }
         }
         Ok(())
     }
 
-    pub async fn invites(&mut self) -> Result<VecDeque<(u32, u32, u32)>> {
+    pub async fn events(&mut self) -> Result<DeltaEvents> {
         // Keep one long-poll request in flight. Normal RPC calls also collect its reply.
         if self.event_request.is_none() {
             self.event_request = Some(self.request("get_next_event_batch", json!([])).await?);
         }
         self.call::<Vec<u32>>("get_all_account_ids", json!([]))
             .await?;
-        Ok(std::mem::take(&mut self.invites))
+        Ok(std::mem::take(&mut self.events))
     }
 
     pub async fn profile_key(&mut self, account: u32, contact: u32) -> Result<Option<String>> {
@@ -216,7 +263,17 @@ impl Delta {
     }
 
     pub async fn send(&mut self, account: u32, chat: u32, data: Value) -> Result<()> {
-        let _: u32 = self.call("send_msg", json!([account, chat, data])).await?;
+        self.send_message(account, chat, data).await.map(|_| ())
+    }
+
+    pub async fn send_message(&mut self, account: u32, chat: u32, data: Value) -> Result<u32> {
+        self.call("send_msg", json!([account, chat, data])).await
+    }
+
+    pub async fn react(&mut self, account: u32, msg_id: u32, key: Option<&str>) -> Result<()> {
+        let keys: Vec<_> = key.into_iter().collect();
+        self.call::<u32>("send_reaction", json!([account, msg_id, keys]))
+            .await?;
         Ok(())
     }
 
@@ -229,6 +286,14 @@ impl Delta {
         let mut ids: Vec<u32> = self.call("get_next_msgs", json!([account])).await?;
         ids.sort_unstable();
         ids.truncate(50);
+        self.messages_by_ids(account, ids).await
+    }
+
+    pub async fn messages_by_ids(
+        &mut self,
+        account: u32,
+        ids: Vec<u32>,
+    ) -> Result<Vec<(u32, MessageResult)>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -369,14 +434,15 @@ mod tests {
             .call::<()>("remove_account", json!([outsider]))
             .await?;
 
-        assert!(delta.invites().await?.is_empty());
+        assert!(delta.events().await?.invites.is_empty());
 
         let chat: u32 = delta
             .call("create_chat_by_contact_id", json!([account, 1]))
             .await?;
-        delta
-            .send(account, chat, json!({"text": "offline message"}))
+        let msg_id = delta
+            .send_message(account, chat, json!({"text": "offline message"}))
             .await?;
+        delta.react(account, msg_id, Some("👍")).await?;
         assert!(
             delta
                 .qr(account)
@@ -398,6 +464,18 @@ mod tests {
             (*id, chat, "offline message"),
             (message.id, message.chat_id, message.text.as_str())
         );
+        assert_eq!(
+            message
+                .reactions
+                .as_ref()
+                .and_then(|reactions| reactions.by_contact(1)),
+            Some("👍")
+        );
+        delta.react(account, msg_id, None).await?;
+        let reactions: Option<Reactions> = delta
+            .call("get_message_reactions", json!([account, msg_id]))
+            .await?;
+        assert!(reactions.is_none());
         delta
             .config(account, "last_msg_id", Some(&id.to_string()))
             .await?;

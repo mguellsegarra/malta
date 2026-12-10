@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -34,6 +34,66 @@ pub struct Route {
     pub closing: Option<Close>,
     pub pending: VecDeque<Event>,
     pub matrix_echoes: VecDeque<String>,
+    #[serde(default)]
+    pub messages: BTreeMap<String, LinkedMessage>,
+    #[serde(default)]
+    pub pending_delta_reactions: BTreeSet<u32>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct LinkedMessage {
+    pub delta_id: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matrix_reactions: Vec<MatrixReaction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirrored_delta_reaction: Option<MirroredReaction>,
+}
+
+impl LinkedMessage {
+    pub fn new(delta_id: u32) -> Self {
+        Self {
+            delta_id,
+            matrix_reactions: Vec::new(),
+            mirrored_delta_reaction: None,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct MatrixReaction {
+    pub event_id: String,
+    pub sender: String,
+    pub key: String,
+    pub redacted: bool,
+}
+
+pub fn latest_matrix_reaction(reactions: &[MatrixReaction]) -> Option<&str> {
+    reactions
+        .iter()
+        .rev()
+        .find(|reaction| !reaction.redacted)
+        .map(|reaction| reaction.key.as_str())
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct MirroredReaction {
+    pub key: String,
+    pub transaction: Uuid,
+    // Absent while the Matrix send is pending. Retries reuse the transaction.
+    pub event_id: Option<String>,
+    #[serde(default)]
+    pub removing: bool,
+}
+
+impl Route {
+    pub fn remember_matrix_echo(&mut self, id: String) {
+        if !self.matrix_echoes.contains(&id) {
+            self.matrix_echoes.push_back(id);
+            if self.matrix_echoes.len() > 256 {
+                self.matrix_echoes.pop_front();
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -138,5 +198,29 @@ impl Store {
         #[cfg(unix)]
         File::open(dir)?.sync_all()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removing_the_latest_matrix_reaction_restores_the_previous_one() {
+        let mut reactions: Vec<_> = ["👍", "❤️"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, key)| MatrixReaction {
+                event_id: format!("${index}"),
+                sender: "@matrix:example.org".into(),
+                key: key.into(),
+                redacted: false,
+            })
+            .collect();
+        assert_eq!(latest_matrix_reaction(&reactions), Some("❤️"));
+        reactions[1].redacted = true;
+        assert_eq!(latest_matrix_reaction(&reactions), Some("👍"));
+        reactions[0].redacted = true;
+        assert_eq!(latest_matrix_reaction(&reactions), None);
     }
 }

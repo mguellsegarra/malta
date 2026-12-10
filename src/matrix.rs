@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::state::Profile;
 
 const CLIENT: &[&str] = &["_matrix", "client", "v3"];
-const MESSAGE_FILTER: &str = r#"{"types":["m.room.message"]}"#;
+const ROOM_EVENT_TYPES: &[&str] = &["m.room.message", "m.reaction", "m.room.redaction"];
 pub const MEDIA_LIMIT: usize = 20 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -87,10 +87,35 @@ pub fn gateway_failed(error: &anyhow::Error) -> bool {
 pub struct Event {
     pub event_id: String,
     pub sender: String,
+    #[serde(rename = "type", default = "message_event_type")]
+    pub kind: String,
+    #[serde(default)]
+    pub redacts: Option<String>,
     #[serde(default)]
     pub content: Value,
     #[serde(default)]
     pub unsigned: Value,
+}
+
+fn message_event_type() -> String {
+    "m.room.message".to_owned()
+}
+
+impl Event {
+    pub fn annotation(&self) -> Option<(&str, &str)> {
+        let relation = &self.content["m.relates_to"];
+        if relation["rel_type"] != "m.annotation" {
+            return None;
+        }
+        Some((
+            text_field(relation, "event_id")?,
+            text_field(relation, "key")?,
+        ))
+    }
+
+    pub fn redacted_event(&self) -> Option<&str> {
+        text_field(&self.content, "redacts").or(self.redacts.as_deref())
+    }
 }
 
 #[derive(Deserialize)]
@@ -453,7 +478,7 @@ impl Matrix {
             "room": {
                 "rooms": rooms,
                 "include_leave": !rooms.is_empty(),
-                "timeline": {"types": ["m.room.message"], "limit": 100},
+                "timeline": {"types": ROOM_EVENT_TYPES, "limit": 100},
                 "state": {"types": []},
                 "ephemeral": {"types": []},
                 "account_data": {"types": []}
@@ -512,6 +537,7 @@ impl Matrix {
             end: Option<String>,
         }
         let mut events = Vec::new();
+        let filter = json!({"types": ROOM_EVENT_TYPES}).to_string();
         while from != to {
             let page: Page = Self::decode(
                 self.request(Method::GET, CLIENT, &["rooms", room, "messages"])
@@ -520,7 +546,7 @@ impl Matrix {
                         ("to", to),
                         ("dir", "b"),
                         ("limit", "100"),
-                        ("filter", MESSAGE_FILTER),
+                        ("filter", filter.as_str()),
                     ]),
             )
             .await?;
@@ -536,12 +562,53 @@ impl Matrix {
     }
 
     pub async fn send(&self, room: &str, txn: &str, msg: &Value) -> Result<String> {
+        self.send_event(room, "m.room.message", txn, msg).await
+    }
+
+    pub async fn react(
+        &self,
+        room: &str,
+        txn: &str,
+        target: &str,
+        key: &str,
+    ) -> Result<Option<String>> {
+        let body =
+            json!({"m.relates_to": {"event_id": target, "key": key, "rel_type": "m.annotation"}});
+        match self.send_event(room, "m.reaction", txn, &body).await {
+            Err(error)
+                if error
+                    .downcast_ref::<MatrixError>()
+                    .is_some_and(|err| err.code.as_deref() == Some("M_DUPLICATE_ANNOTATION")) =>
+            {
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    pub async fn redact(&self, room: &str, txn: &str, target: &str) -> Result<()> {
+        match self
+            .put::<Value>(&["rooms", room, "redact", target, txn], &json!({}))
+            .await
+        {
+            Err(error) if missing(&error) => Ok(()),
+            result => result.map(|_| ()),
+        }
+    }
+
+    async fn send_event(
+        &self,
+        room: &str,
+        event_type: &str,
+        txn: &str,
+        body: &Value,
+    ) -> Result<String> {
         #[derive(Deserialize)]
         struct Sent {
             event_id: String,
         }
         Ok(self
-            .put::<Sent>(&["rooms", room, "send", "m.room.message", txn], msg)
+            .put::<Sent>(&["rooms", room, "send", event_type, txn], body)
             .await?
             .event_id)
     }
@@ -635,6 +702,26 @@ impl Matrix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reactions_and_both_redaction_formats_preserve_the_event_target() -> Result<()> {
+        let reaction: Event = serde_json::from_value(json!({
+            "type": "m.reaction", "event_id": "$reaction", "sender": "@me:example.org",
+            "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$message", "key": "❤️"}}
+        }))?;
+        assert_eq!(reaction.annotation(), Some(("$message", "❤️")));
+        for redaction in [
+            json!({"type": "m.room.redaction", "event_id": "$redaction", "sender": "@me:example.org", "redacts": "$reaction"}),
+            json!({"type": "m.room.redaction", "event_id": "$redaction", "sender": "@me:example.org", "content": {"redacts": "$reaction"}}),
+        ] {
+            let event: Event = serde_json::from_value(redaction)?;
+            assert_eq!(event.redacted_event(), Some("$reaction"));
+        }
+        let legacy: Event =
+            serde_json::from_value(json!({"event_id": "$old", "sender": "@me:example.org"}))?;
+        assert_eq!(legacy.kind, "m.room.message");
+        Ok(())
+    }
 
     #[test]
     fn encrypted_dm_is_recognized_but_unavailable_for_plaintext_forwarding() {
