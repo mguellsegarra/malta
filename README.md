@@ -23,7 +23,7 @@ You'll need Rust 1.89 or later, a Matrix account and access token, the Delta Cha
    ./target/release/malta malta.toml
    ```
 
-3. At the `malta>` prompt, run `/control` and scan the QR with Delta Chat. Then run `/open @someone:example.org` or `/open <room ID>` and open the returned invitation with the same Delta Chat profile.
+3. At the `malta>` prompt, run `/control` and scan the QR with Delta Chat. Then run `/open @someone:example.org` for an existing DM or `/open <room ID>` for a joined room. Open the returned invitation with the same Delta Chat profile.
 
 Run `/help` for terminal commands. Use `/invites` and `/accept <room ID>` to join a room you've been invited to.
 

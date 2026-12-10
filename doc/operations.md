@@ -34,7 +34,8 @@ Keep the data directory between restarts. It contains the Chatmail account datab
 | Malta cannot start the RPC server | Run `deltachat-rpc-server --version` in the same shell. Check the executable’s permissions, `PATH`, or `delta_rpc`. |
 | Matrix authentication fails | Check the homeserver URL and that the token belongs to that account and is still valid. Restart Malta with the corrected environment. |
 | Matrix sync times out | Message sync retries in the background with increasing delays. You can still use the terminal while the homeserver responds. Check the homeserver’s status if timeouts continue. |
-| `/open @user:server` reports a Matrix gateway error | The error identifies the failed operation. Retry `/open` with the same Matrix ID to resume using the saved room. For an existing unencrypted conversation, you can also use `/open <room ID>`. |
+| `/open @user:server` reports an encrypted DM | Malta found the existing Matrix DM. This release requires an unencrypted Matrix room and stops before creating a bridge. |
+| `/open @user:server` finds no DM | Use `/rooms` and `/open <room ID>` to select an existing unencrypted room directly. |
 | `/control` or `/invite` fails | Check Malta’s terminal output and verify the Chatmail relay hostname and its account registration support. Retry the command after correcting the issue. |
 | A chat is stuck waiting for setup | Use `/chats` and `/invite <number>`. Open the invitation from the Delta Chat profile that paired with the main chat. |
 | A Matrix room can be joined but not bridged | Check the room’s encryption setting and membership. For a direct chat Malta expects the Matrix account and its intended contact. |

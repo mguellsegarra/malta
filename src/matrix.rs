@@ -83,16 +83,6 @@ pub fn gateway_failed(error: &anyhow::Error) -> bool {
     )
 }
 
-pub fn creation_may_have_succeeded(error: &anyhow::Error) -> bool {
-    gateway_failed(error)
-        || error
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_timeout)
-        || error
-            .downcast_ref::<MatrixError>()
-            .is_some_and(|err| err.code.as_deref() == Some("M_ROOM_IN_USE"))
-}
-
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Event {
     pub event_id: String,
@@ -144,7 +134,7 @@ struct StateEvent {
 pub struct Room {
     pub encrypted: bool,
     pub profile: Profile,
-    invite_only: bool,
+    canonical_alias: Option<String>,
     members: BTreeSet<String>,
     names: BTreeMap<String, String>,
 }
@@ -155,20 +145,15 @@ impl Room {
     }
 
     pub fn allows(&self, user: &str, direct: Option<&str>) -> bool {
-        !self.encrypted
-            && direct.is_none_or(|peer| {
-                self.members.contains(peer) && self.has_only_dm_members(user, peer)
-            })
+        !self.encrypted && direct.is_none_or(|peer| self.is_direct_between(user, peer))
     }
 
-    pub fn can_resume_direct_invite(&self, user: &str, peer: &str) -> bool {
-        !self.encrypted && self.invite_only && self.has_only_dm_members(user, peer)
+    pub fn is_direct_between(&self, user: &str, peer: &str) -> bool {
+        self.members.len() == 2 && self.members.contains(user) && self.members.contains(peer)
     }
 
-    fn has_only_dm_members(&self, user: &str, peer: &str) -> bool {
-        self.members
-            .iter()
-            .all(|member| member == user || member == peer)
+    pub fn has_alias(&self, alias: &str) -> bool {
+        self.canonical_alias.as_deref() == Some(alias)
     }
 }
 
@@ -367,7 +352,7 @@ impl Matrix {
             .context("read Matrix room state")?;
         let mut room = Room {
             encrypted: false,
-            invite_only: false,
+            canonical_alias: None,
             profile: Profile {
                 name: id.to_owned(),
                 avatar: None,
@@ -376,17 +361,13 @@ impl Matrix {
             names: BTreeMap::new(),
         };
         let mut name = None;
-        let mut alias = None;
         let mut joined = false;
         for event in events {
             match event.kind.as_str() {
                 "m.room.encryption" if event.state_key.is_empty() => room.encrypted = true,
-                "m.room.join_rules" if event.state_key.is_empty() => {
-                    room.invite_only = text_field(&event.content, "join_rule") == Some("invite");
-                }
                 "m.room.name" => name = text_field(&event.content, "name").map(str::to_owned),
                 "m.room.canonical_alias" => {
-                    alias = text_field(&event.content, "alias").map(str::to_owned)
+                    room.canonical_alias = text_field(&event.content, "alias").map(str::to_owned)
                 }
                 "m.room.avatar" => {
                     room.profile.avatar = text_field(&event.content, "url").map(str::to_owned)
@@ -413,7 +394,7 @@ impl Matrix {
             }
             .into());
         }
-        if let Some(name) = name.or(alias) {
+        if let Some(name) = name.or_else(|| room.canonical_alias.clone()) {
             room.profile.name = name;
         }
         Ok(room)
@@ -445,57 +426,6 @@ impl Matrix {
             Err(err) if missing(&err) => Ok(BTreeMap::new()),
             result => result.context("read Matrix direct-chat list"),
         }
-    }
-
-    pub async fn record_direct(&self, room: &str, user: &str) -> Result<()> {
-        let mut mapping = self.direct_rooms().await?;
-        let rooms = mapping.entry(user.to_owned()).or_default();
-        if !rooms.iter().any(|id| id == room) {
-            rooms.push(room.to_owned());
-            let _: Value = self
-                .put(
-                    &["user", &self.user, "account_data", "m.direct"],
-                    &json!(mapping),
-                )
-                .await
-                .context("save Matrix direct-chat mapping")?;
-        }
-        Ok(())
-    }
-
-    pub async fn create_direct(&self, alias_localpart: &str) -> Result<String> {
-        let response: RoomId = self
-            .post(
-                &["createRoom"],
-                &json!({
-                    "visibility": "private",
-                    "preset": "private_chat",
-                    "room_alias_name": alias_localpart,
-                }),
-            )
-            .await
-            .context("create private Matrix room")?;
-        Ok(response.room_id)
-    }
-
-    pub async fn invite_direct(&self, room: &str, user: &str) -> Result<()> {
-        // Write the membership state so the invitee can identify the room as a DM.
-        let _: Value = self
-            .put(
-                &["rooms", room, "state", "m.room.member", user],
-                &json!({"membership": "invite", "is_direct": true}),
-            )
-            .await
-            .context("invite Matrix user to the saved room")?;
-        Ok(())
-    }
-
-    pub async fn resolve(&self, alias: &str) -> Result<String> {
-        Ok(self
-            .get::<RoomId>(&["directory", "room", alias])
-            .await
-            .context("look up the saved Matrix room alias")?
-            .room_id)
     }
 
     pub async fn join(&self, room: &str) -> Result<String> {
@@ -707,31 +637,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_private_dm_can_resume_after_room_creation_without_an_invite() {
+    fn encrypted_dm_is_recognized_but_unavailable_for_plaintext_forwarding() {
         let user = "@malta:example.org";
         let peer = "@peer:elsewhere.example";
-        let mut room = Room {
-            encrypted: false,
-            invite_only: true,
+        let room = Room {
+            encrypted: true,
+            canonical_alias: None,
             profile: Profile {
                 name: String::new(),
                 avatar: None,
             },
-            members: BTreeSet::from([user.to_owned()]),
+            members: BTreeSet::from([user.to_owned(), peer.to_owned()]),
             names: BTreeMap::new(),
         };
-        assert!(room.can_resume_direct_invite(user, peer));
+        assert!(room.is_direct_between(user, peer));
         assert!(!room.allows(user, Some(peer)));
-        room.members.insert(peer.to_owned());
-        assert!(room.allows(user, Some(peer)));
-        room.members.insert("@other:example.org".to_owned());
-        assert!(!room.can_resume_direct_invite(user, peer));
-        room.members.remove("@other:example.org");
-        room.invite_only = false;
-        assert!(!room.can_resume_direct_invite(user, peer));
-        room.invite_only = true;
-        room.encrypted = true;
-        assert!(!room.can_resume_direct_invite(user, peer));
+        assert!(!room.is_direct_between(user, "@other:example.org"));
+    }
+
+    #[test]
+    fn a_previously_generated_room_is_excluded_from_direct_chat_selection() {
+        let legacy_alias = "#malta-old:example.org";
+        let room = Room {
+            encrypted: false,
+            canonical_alias: Some(legacy_alias.to_owned()),
+            profile: Profile {
+                name: "Chat with a custom room name".into(),
+                avatar: None,
+            },
+            members: BTreeSet::new(),
+            names: BTreeMap::new(),
+        };
+        assert!(room.has_alias(legacy_alias));
+        assert!(!room.has_alias("#malta-other:example.org"));
     }
 
     #[test]
@@ -742,7 +680,6 @@ mod tests {
         })
         .context("create private Matrix room");
         assert!(gateway_failed(&error));
-        assert!(creation_may_have_succeeded(&error));
         assert!(!missing(&error));
     }
 

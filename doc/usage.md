@@ -44,7 +44,7 @@ Malta verifies the Matrix account and shows the `malta>` prompt. Use commands wi
 
 1. Run `/control` in the terminal. Scan the SecureJoin QR using Delta Chat or open the printed invitation link. Share the main invitation only with the profile you want to own the bridge.
 2. Wait for Malta to confirm pairing. The first Delta Chat profile to complete SecureJoin becomes the owner. The new **Malta** conversation accepts the same management commands as the terminal, apart from the terminal-only commands listed below.
-3. Pick one conversation to try. Run `/users Alice` to find a Matrix user, then `/open @alice:example.org` using the returned Matrix ID. To bridge a room, copy its ID from `/rooms` and run `/open <room ID>`. Use a Matrix room that has end-to-end encryption disabled.
+3. Pick an existing unencrypted conversation to try. Use `/open @alice:example.org` for a Matrix DM, or copy a joined room’s ID from `/rooms` and run `/open <room ID>`. If the DM uses end-to-end encryption, Malta reports that room and stops there.
 4. Open the returned invitation with the Delta Chat profile that owns the main chat. A new Delta Chat conversation will appear for that Matrix room or direct chat. Send a test message in each direction.
 
 For an incoming Matrix invitation, run `/invites` followed by `/accept <room ID>`. Then run `/open <room ID>` to bridge it. Use `/join #room:example.org` to join a room by alias and set up a bridge in one command.
@@ -62,7 +62,7 @@ If you run `/open` before pairing, Malta assigns the conversation a number and w
 | `/rooms` | List up to 30 joined Matrix rooms and flag encrypted ones. |
 | `/invites` | List pending Matrix room invitations. |
 | `/accept <room ID>` | Accept a pending Matrix invitation. |
-| `/open @user:server` | Bridge a direct chat with a Matrix user. |
+| `/open @user:server` | Bridge an existing unencrypted Matrix DM. |
 | `/open <room ID>` | Bridge a Matrix room you have joined. |
 | `/join <room ID or alias>` | Join a Matrix room and set up a bridge. |
 | `/chats` | List chat numbers and their setup status. |

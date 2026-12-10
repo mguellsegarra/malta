@@ -11,7 +11,6 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
-use uuid::Uuid;
 
 use crate::delta::{Delta, Message, MessageResult};
 use crate::matrix::{self, Event, MEDIA_LIMIT, Matrix, Media, Room, Sync, text_field};
@@ -23,7 +22,7 @@ const HELP: &str = "/help — show commands\n\
     /invites — list pending Matrix invitations\n\
     /accept <room ID> — accept a Matrix invitation\n\
     /chats — list bridged conversations and their numbers\n\
-    /open @user:server — open a Matrix direct chat\n\
+    /open @user:server — bridge an existing Matrix direct chat\n\
     /open !room — bridge a joined Matrix room\n\
     /join #room:server — join and bridge a Matrix room by ID or alias\n\
     /invite <number> — resend or finish setting up a Chatmail invitation\n\
@@ -515,8 +514,7 @@ impl Bridge {
                 "No bridged chats. Use /open to start one.",
             )),
             "/open" if matrix_id(arg, '@') && arg != self.matrix.user => {
-                let room = self.direct_room(arg).await?;
-                self.open(&room, Some(arg)).await
+                self.open_direct(arg).await
             }
             "/open" if room_id(arg) => self.open(arg, None).await,
             "/open" => Ok("Use /open @user:server or /open <room ID>.".to_owned()),
@@ -559,80 +557,42 @@ impl Bridge {
         }
     }
 
-    async fn direct_room(&mut self, user: &str) -> Result<String> {
-        for route in self.store.state.routes.values() {
-            if route.closing.is_none() && route.direct_user.as_deref() == Some(user) {
-                return Ok(route.room.clone());
-            }
-        }
+    async fn open_direct(&mut self, user: &str) -> Result<String> {
         let direct = self.matrix.direct_rooms().await?;
-        for room in direct.get(user).into_iter().flatten() {
-            match self.matrix.room(room).await {
-                Ok(info) if info.allows(&self.matrix.user, Some(user)) => {
-                    return Ok(room.clone());
-                }
-                Ok(_) => {}
-                Err(err) if matrix::missing(&err) || matrix::forbidden(&err) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        if let Some(localpart) = self.store.state.dm_aliases.get(user) {
-            let alias = self.matrix.local_alias(localpart)?;
-            match self.matrix.resolve(&alias).await {
-                Ok(room) => match self.matrix.room(&room).await {
-                    Ok(info) if info.allows(&self.matrix.user, Some(user)) => {
-                        self.matrix.record_direct(&room, user).await?;
-                        return Ok(room);
-                    }
-                    Ok(info) if info.can_resume_direct_invite(&self.matrix.user, user) => {
-                        self.matrix.invite_direct(&room, user).await?;
-                        self.matrix.record_direct(&room, user).await?;
-                        return Ok(room);
-                    }
-                    Ok(_) => {}
-                    Err(err) if matrix::missing(&err) || matrix::forbidden(&err) => {}
-                    Err(err) => return Err(err),
-                },
-                Err(err) if matrix::missing(&err) => {
-                    return self.create_direct(localpart, user).await;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        let localpart = format!("malta-{}", Uuid::new_v4().simple());
-        self.store
+        let legacy_alias = self
+            .store
             .state
             .dm_aliases
-            .insert(user.to_owned(), localpart.clone());
-        self.store.save()?;
-        self.create_direct(&localpart, user).await
-    }
-
-    async fn create_direct(&self, alias_localpart: &str, user: &str) -> Result<String> {
-        let room = match self.matrix.create_direct(alias_localpart).await {
-            Ok(room) => room,
-            Err(err) if matrix::creation_may_have_succeeded(&err) => {
-                let alias = self.matrix.local_alias(alias_localpart)?;
-                let Ok(room) = self.matrix.resolve(&alias).await else {
-                    return Err(err)
-                        .context("retry /open to resume with the same Matrix room alias");
-                };
-                let info = self.matrix.room(&room).await?;
-                if info.allows(&self.matrix.user, Some(user)) {
-                    self.matrix.record_direct(&room, user).await?;
-                    return Ok(room);
-                }
-                ensure!(
-                    info.can_resume_direct_invite(&self.matrix.user, user),
-                    "the saved Matrix room is unsuitable for a private direct invite"
-                );
-                room
+            .get(user)
+            .map(|localpart| self.matrix.local_alias(localpart))
+            .transpose()?;
+        let mut existing = None;
+        for id in direct.get(user).into_iter().flatten() {
+            let room = match self.matrix.room(id).await {
+                Ok(room) => room,
+                Err(err) if matrix::missing(&err) || matrix::forbidden(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            if !room.is_direct_between(&self.matrix.user, user)
+                || legacy_alias
+                    .as_deref()
+                    .is_some_and(|alias| room.has_alias(alias))
+            {
+                continue;
             }
-            Err(err) => return Err(err),
-        };
-        self.matrix.invite_direct(&room, user).await?;
-        self.matrix.record_direct(&room, user).await?;
-        Ok(room)
+            if room.encrypted {
+                return Ok(encrypted_room(id));
+            }
+            if existing.is_none() {
+                existing = Some(id);
+            }
+        }
+        match existing {
+            Some(id) => self.open(id, Some(user)).await,
+            None => Ok(format!(
+                "No existing Matrix DM with {user} is available to bridge. Use /open <room ID> to select a joined unencrypted room."
+            )),
+        }
     }
 
     async fn open(&mut self, room_id: &str, direct_user: Option<&str>) -> Result<String> {
@@ -645,11 +605,11 @@ impl Bridge {
             }
             Err(err) => return Err(err),
         };
+        if room.encrypted {
+            return Ok(encrypted_room(room_id));
+        }
         if !room.allows(&self.matrix.user, direct_user) {
-            return Ok(
-                "This Matrix room is encrypted or has additional participants in a direct chat."
-                    .to_owned(),
-            );
+            return Ok("The Matrix direct chat’s participants changed.".to_owned());
         }
         if let Some(route) = self
             .store
@@ -1123,6 +1083,12 @@ impl Bridge {
 
 fn is_peer(peer: Peer, message: &Message) -> bool {
     peer.chat == message.chat_id && peer.contact == message.from_id
+}
+
+fn encrypted_room(room: &str) -> String {
+    format!(
+        "Matrix room {room} uses end-to-end encryption. This Malta version requires an unencrypted Matrix room."
+    )
 }
 
 fn room_id(value: &str) -> bool {
