@@ -1,0 +1,123 @@
+name: Build binaries
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: armv7-unknown-linux-gnueabihf
+            os: ubuntu-24.04
+            compiler_package: gcc-arm-linux-gnueabihf
+            compiler: arm-linux-gnueabihf-gcc
+            libc_package: libc6-dev-armhf-cross
+            sysroot: /usr/arm-linux-gnueabihf
+            emulator: qemu-arm
+          - target: mips-unknown-linux-gnu
+            os: ubuntu-24.04
+            compiler_package: gcc-13-mips-linux-gnu
+            compiler: mips-linux-gnu-gcc-13
+            libc_package: libc6-dev-mips-cross
+            sysroot: /usr/mips-linux-gnu
+            emulator: qemu-mips
+            build_std: true
+          - target: mipsel-unknown-linux-gnu
+            os: ubuntu-24.04
+            compiler_package: gcc-13-mipsel-linux-gnu
+            compiler: mipsel-linux-gnu-gcc-13
+            libc_package: libc6-dev-mipsel-cross
+            sysroot: /usr/mipsel-linux-gnu
+            emulator: qemu-mipsel
+            build_std: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+            archive: zip
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            archive: zip
+
+    env:
+      MALTA_TARGET: ${{ matrix.target }}
+      MALTA_ARCHIVE: malta-${{ matrix.target }}.${{ matrix.archive || 'tar.gz' }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux cross tools
+        if: matrix.compiler_package != ''
+        shell: bash
+        env:
+          MALTA_COMPILER_PACKAGE: ${{ matrix.compiler_package }}
+          MALTA_COMPILER: ${{ matrix.compiler }}
+          MALTA_LIBC_PACKAGE: ${{ matrix.libc_package }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "$MALTA_COMPILER_PACKAGE" "$MALTA_LIBC_PACKAGE" qemu-user
+          target_key="${MALTA_TARGET//-/_}"
+          {
+            printf 'CARGO_TARGET_%s_LINKER=%s\n' "${target_key^^}" "$MALTA_COMPILER"
+            printf 'CC_%s=%s\n' "$target_key" "$MALTA_COMPILER"
+          } >> "$GITHUB_ENV"
+
+      - name: Build with stable Rust
+        if: '!matrix.build_std'
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add --toolchain stable ${{ matrix.target }}
+          cargo +stable build --locked --release --target ${{ matrix.target }}
+
+      - name: Build Malta and the MIPS standard library
+        if: matrix.build_std
+        shell: bash
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          cargo +nightly build -Z build-std=std,panic_abort --locked --release --target "$MALTA_TARGET"
+
+      - name: Smoke-test and package Unix binary
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          MALTA_EMULATOR: ${{ matrix.emulator }}
+          MALTA_SYSROOT: ${{ matrix.sysroot }}
+        run: |
+          binary_dir="target/$MALTA_TARGET/release"
+          if [[ -n "$MALTA_EMULATOR" ]]; then
+            "$MALTA_EMULATOR" -L "$MALTA_SYSROOT" "$binary_dir/malta" --help
+          else
+            "$binary_dir/malta" --help
+          fi
+          tar -czf "$MALTA_ARCHIVE" malta.example.toml -C "$binary_dir" malta
+
+      - name: Smoke-test and package Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $binary = "target/$env:MALTA_TARGET/release/malta.exe"
+          & "./$binary" --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path $binary, "malta.example.toml" -DestinationPath $env:MALTA_ARCHIVE
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.MALTA_ARCHIVE }}
+          archive: false
+          if-no-files-found: error

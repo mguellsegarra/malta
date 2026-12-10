@@ -52,6 +52,14 @@ Check the Matrix user ID printed at startup to confirm Malta is using the accoun
 
 For an incoming Matrix room invitation, send `/invites` in the Malta chat and then `/accept <room ID>`. After joining, use `/open <room ID>` to bridge it.
 
+## CI binaries
+
+On GitHub, open **Actions → Build binaries**, select a run, and download the artifact for your platform. Each archive contains the Malta executable and `malta.example.toml`. Download `deltachat-rpc-server` separately. [Build workflow](.github/workflows/build.yml)
+
+- **Linux (glibc)** includes x64, ARMv7 hard-float, ARM64, and both byte orders of 32-bit MIPS.
+- **macOS** includes Apple Silicon.
+- **Windows** includes x64 and ARM64.
+
 ## Documentation
 
 - [Setup and everyday use](doc/usage.md) includes the command reference.
