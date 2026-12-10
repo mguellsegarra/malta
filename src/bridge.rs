@@ -18,8 +18,8 @@ use crate::matrix::{
     self, Event, MEDIA_LIMIT, Matrix, Media, Room, Sync, strip_reply_fallback, text_field,
 };
 use crate::state::{
-    Close, LinkedMessage, MatrixReaction, MirroredReaction, Owner, Peer, Profile, Route, Store,
-    latest_matrix_reaction,
+    Close, LinkedMessage, MatrixReaction, MessageOrigin, MirroredReaction, Owner, Peer, Profile,
+    Route, Store, latest_matrix_reaction,
 };
 
 const HELP: &str = "/help — show commands\n\
@@ -267,13 +267,15 @@ impl Bridge {
         for id in existing {
             if !known.contains(&id) {
                 self.delta.call::<()>("remove_account", json!([id])).await?;
+            } else if Some(id) != self.store.state.control {
+                self.delta.enable_read_receipts(id).await?;
             }
         }
         // Core only reports live changes. Recheck saved messages after a restart.
         for route in self.store.state.routes.values_mut() {
             if route.peer.is_some() {
                 route
-                    .pending_delta_reactions
+                    .pending_delta_updates
                     .extend(route.messages.values().map(|link| link.delta_id));
             }
         }
@@ -323,7 +325,16 @@ impl Bridge {
                         peer.chat == change.chat && peer.contact == change.contact
                     })
             }) {
-                queued |= route.pending_delta_reactions.insert(change.message);
+                queued |= route.pending_delta_updates.insert(change.message);
+            }
+        }
+        for (account, chat, message) in events.reads {
+            if let Some(route) = self.store.state.routes.values_mut().find(|route| {
+                route.account == Some(account)
+                    && route.closing.is_none()
+                    && route.peer.is_some_and(|peer| peer.chat == chat)
+            }) {
+                queued |= route.pending_delta_updates.insert(message);
             }
         }
         if queued {
@@ -465,7 +476,9 @@ impl Bridge {
         };
         self.delta
             .send(account, message.chat_id, json!({"text": reply}))
-            .await
+            .await?;
+        let result = self.delta.mark_seen(account, &[message.id]).await;
+        self.report("Delta control receipt", result)
     }
 
     async fn command(&mut self, text: &str) -> Result<String> {
@@ -666,7 +679,8 @@ impl Bridge {
                 pending: VecDeque::new(),
                 matrix_echoes: VecDeque::new(),
                 messages: Default::default(),
-                pending_delta_reactions: Default::default(),
+                pending_delta_updates: Default::default(),
+                reads: Default::default(),
             },
         );
         self.store.save()?;
@@ -861,7 +875,7 @@ impl Bridge {
         route
             .messages
             .entry(id)
-            .or_insert_with(|| LinkedMessage::new(message.id));
+            .or_insert_with(|| LinkedMessage::new(message.id, MessageOrigin::Delta));
         self.store.save()
     }
 
@@ -942,21 +956,26 @@ impl Bridge {
         if self.store.state.since.as_ref() == Some(&sync.next_batch) {
             return Ok(());
         }
-        let mut batches = Vec::new();
         let prefix = self.txn_prefix();
         if self.store.state.since.is_some() {
-            for (&shortcut, route) in &self.store.state.routes {
+            for route in self.store.state.routes.values_mut() {
                 if route.closing.is_some() {
                     continue;
                 }
                 if sync.rooms.leave.contains_key(&route.room) {
-                    batches.push((shortcut, None));
+                    route.closing = Some(Close::Local);
                     continue;
                 }
                 let Some(join) = sync.rooms.join.remove(&route.room) else {
                     continue;
                 };
                 let mut events = join.timeline.events;
+                route.reads.observe(&events, &mut route.messages);
+                route.reads.queue(
+                    join.ephemeral
+                        .read_targets(&self.matrix.user, route.direct_user.as_deref()),
+                    &route.messages,
+                );
                 let mut seen: BTreeSet<String> = route
                     .pending
                     .iter()
@@ -974,20 +993,7 @@ impl Bridge {
                             .is_some_and(|txn| txn.starts_with(&prefix));
                     !sent_here && seen.insert(event.event_id.clone())
                 });
-                batches.push((shortcut, Some(events)));
-            }
-        }
-        for (key, events) in batches {
-            let route = self
-                .store
-                .state
-                .routes
-                .get_mut(&key)
-                .context("chat missing")?;
-            if let Some(events) = events {
                 route.pending.extend(events);
-            } else {
-                route.closing = Some(Close::Local);
             }
         }
         self.store.state.since = Some(sync.next_batch);
@@ -1002,7 +1008,9 @@ impl Bridge {
         if route.closing.is_some()
             || (!refresh
                 && (route.peer.is_none()
-                    || (route.pending.is_empty() && route.pending_delta_reactions.is_empty())))
+                    || (route.pending.is_empty()
+                        && route.pending_delta_updates.is_empty()
+                        && route.reads.pending_matrix_reads.is_empty())))
         {
             return Ok(());
         }
@@ -1017,6 +1025,8 @@ impl Bridge {
             self.report("sync Chatmail profile", result)?;
         }
         if let Some(peer) = peer {
+            let result = self.deliver_matrix_reads(shortcut, account, peer).await;
+            self.report("Matrix read receipt", result)?;
             for _ in 0..50 {
                 let route = &self.store.state.routes[&shortcut];
                 let Some(event) = route.pending.front().cloned() else {
@@ -1032,6 +1042,11 @@ impl Bridge {
                 };
                 match event.kind.as_str() {
                     "m.room.message" if !route.messages.contains_key(&event.event_id) => {
+                        let origin = if event.sender == self.matrix.user {
+                            MessageOrigin::OwnMatrix
+                        } else {
+                            MessageOrigin::Matrix
+                        };
                         let reply_to = event
                             .reply_target()
                             .and_then(|id| route.messages.get(id))
@@ -1046,7 +1061,7 @@ impl Bridge {
                                 .get_mut(&shortcut)
                                 .context("chat missing")?
                                 .messages
-                                .insert(event.event_id, LinkedMessage::new(id));
+                                .insert(event.event_id, LinkedMessage::new(id, origin));
                         }
                     }
                     "m.reaction" | "m.room.redaction" => {
@@ -1064,10 +1079,60 @@ impl Bridge {
                     .pop_front();
                 self.store.save()?;
             }
-            self.deliver_delta_reactions(shortcut, account, peer, &room_id)
+            self.deliver_delta_updates(shortcut, account, peer, &room_id)
                 .await?;
         }
         Ok(())
+    }
+
+    async fn deliver_matrix_reads(
+        &mut self,
+        shortcut: u32,
+        account: u32,
+        peer: Peer,
+    ) -> Result<()> {
+        let route = &self.store.state.routes[&shortcut];
+        let targets: Vec<_> = route
+            .reads
+            .pending_matrix_reads
+            .iter()
+            .take(50)
+            .map(|event| (event.clone(), route.messages[event].delta_id))
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let ids = targets.iter().map(|(_, id)| *id).collect();
+        let mut seen = Vec::new();
+        for (id, result) in self.delta.messages_by_ids(account, ids).await? {
+            match result {
+                MessageResult::Message(message) if is_peer(peer, &message) && message.id == id => {
+                    seen.push(id);
+                }
+                MessageResult::LoadingError { error } if error != "Message does not exist" => {
+                    bail!("load Delta read receipt target: {error}");
+                }
+                _ => {}
+            }
+        }
+        if !seen.is_empty() {
+            self.delta.mark_seen(account, &seen).await?;
+        }
+        let route = self
+            .store
+            .state
+            .routes
+            .get_mut(&shortcut)
+            .context("chat missing")?;
+        for (event, _) in targets {
+            route.reads.pending_matrix_reads.remove(&event);
+            route
+                .messages
+                .get_mut(&event)
+                .context("read receipt target missing")?
+                .read_on_matrix = true;
+        }
+        self.store.save()
     }
 
     async fn apply_matrix_reaction(
@@ -1164,12 +1229,12 @@ impl Bridge {
             .matrix_reactions = reactions;
         if event.kind == "m.room.redaction" {
             // A previously identical Matrix reaction can have prevented sending the Delta reaction.
-            route.pending_delta_reactions.insert(delta_id);
+            route.pending_delta_updates.insert(delta_id);
         }
         Ok(())
     }
 
-    async fn deliver_delta_reactions(
+    async fn deliver_delta_updates(
         &mut self,
         shortcut: u32,
         account: u32,
@@ -1178,7 +1243,7 @@ impl Bridge {
     ) -> Result<()> {
         let route = &self.store.state.routes[&shortcut];
         let ids = route
-            .pending_delta_reactions
+            .pending_delta_updates
             .iter()
             .take(25)
             .copied()
@@ -1196,13 +1261,18 @@ impl Bridge {
                         .as_ref()
                         .and_then(|reactions| reactions.by_contact(peer.contact))
                         .filter(|key| valid_reaction(key));
-                    self.sync_delta_reaction(shortcut, room, &matrix_id, emoji)
-                        .await
+                    let reaction = self
+                        .sync_delta_reaction(shortcut, room, &matrix_id, emoji)
+                        .await;
+                    let read = self
+                        .sync_delta_read(shortcut, account, peer, &matrix_id, &message)
+                        .await;
+                    reaction.and(read)
                 }
                 (Some(_), MessageResult::LoadingError { error })
                     if error != "Message does not exist" =>
                 {
-                    Err(anyhow::anyhow!("load Delta reaction source: {error}"))
+                    Err(anyhow::anyhow!("load Delta message: {error}"))
                 }
                 _ => Ok(()),
             };
@@ -1212,16 +1282,46 @@ impl Bridge {
                     .routes
                     .get_mut(&shortcut)
                     .context("chat missing")?
-                    .pending_delta_reactions
+                    .pending_delta_updates
                     .remove(&id);
                 changed = true;
             }
-            self.report("Delta reaction", outcome)?;
+            self.report("Delta message update", outcome)?;
         }
         if changed {
             self.store.save()?;
         }
         Ok(())
+    }
+
+    async fn sync_delta_read(
+        &mut self,
+        shortcut: u32,
+        account: u32,
+        peer: Peer,
+        event: &str,
+        message: &Message,
+    ) -> Result<()> {
+        let route = &self.store.state.routes[&shortcut];
+        if message.id <= route.reads.delta_read_through
+            || matches!(route.messages[event].origin, Some(MessageOrigin::OwnMatrix))
+            || !message.has_read_receipt()
+            || !self
+                .delta
+                .read_by(account, message.id, peer.contact)
+                .await?
+        {
+            return Ok(());
+        }
+        self.matrix.send_read_receipt(&route.room, event).await?;
+        self.store
+            .state
+            .routes
+            .get_mut(&shortcut)
+            .context("chat missing")?
+            .reads
+            .delta_read_through = message.id;
+        self.store.save()
     }
 
     async fn sync_delta_reaction(

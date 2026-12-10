@@ -13,6 +13,7 @@ Each conversation has a separate Chatmail profile. A Matrix direct chat uses the
 - The Matrix room must have end-to-end encryption disabled. The Delta Chat side uses encrypted one-to-one chats with the owner. Malta processes readable messages and stores queued Matrix messages on the machine where it runs.
 - Malta forwards text and attachments up to 20 MiB, subject to server limits. Replies in either app stay attached to the original message when Malta has a saved link for it in that conversation. Older messages without a saved link receive replies as ordinary messages.
 - Reaction adds, changes, and removals sync in both directions for messages with saved bridge IDs. Chatmail supports one reaction per profile per message, so Delta Chat shows the latest active Matrix reaction. Removing it restores the previous active reaction, if any.
+- Delta Chat’s second tick follows a public Matrix read receipt. In a direct chat the receipt must come from the linked Matrix contact. In a room, a receipt from any other Matrix member counts. When the Delta Chat owner reads a forwarded Matrix message, Malta posts a public read receipt as the linked Matrix account. Malta uses Matrix room and main-timeline receipts. [Delta Chat read receipts](https://delta.chat/en/help#what-do-the-ticks-shown-beside-outgoing-messages-mean)
 - Pending messages and sync cursors are saved between runs. Malta uses Matrix transaction IDs when retrying Delta-to-Matrix sends. A crash immediately after enqueueing a Matrix-to-Delta message can cause that message to be sent again after restart.
 - Remote mailbox expiry follows the Chatmail relay’s pruning policy. `/close` removes the local profile for the conversation. Use `/leave` when you also want the Matrix account to leave the room.
 
@@ -41,6 +42,7 @@ Keep the data directory between restarts. It contains the Chatmail account datab
 | A chat is stuck waiting for setup | Use `/chats` and `/invite <number>`. Open the invitation from the Delta Chat profile that paired with the main chat. |
 | A Matrix room can be joined but not bridged | Check the room’s encryption setting and membership. For a direct chat Malta expects the Matrix account and its intended contact. |
 | An attachment arrives as a text notice | Check the file size and the homeserver’s media access and upload limits. |
+| An outgoing Delta Chat message stays at one tick | Turn on **Settings → Chats → Read Receipts** in Delta Chat and have the Matrix contact open the conversation with public read receipts enabled. Try with a new message after upgrading. |
 
 To exercise the offline RPC round trip, profile persistence, and identity across multiple relay addresses, install the RPC server and run:
 

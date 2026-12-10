@@ -36,13 +36,103 @@ pub struct Route {
     pub matrix_echoes: VecDeque<String>,
     #[serde(default)]
     pub messages: BTreeMap<String, LinkedMessage>,
+    #[serde(default, alias = "pending_delta_reactions")]
+    pub pending_delta_updates: BTreeSet<u32>,
     #[serde(default)]
-    pub pending_delta_reactions: BTreeSet<u32>,
+    pub reads: ReadSync,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct ReadSync {
+    recent_matrix_events: VecDeque<(u64, String)>,
+    pub pending_matrix_reads: BTreeSet<String>,
+    pub delta_read_through: u32,
+}
+
+impl ReadSync {
+    pub fn observe(&mut self, events: &[Event], messages: &mut BTreeMap<String, LinkedMessage>) {
+        let mut observed: BTreeSet<_> = self
+            .recent_matrix_events
+            .iter()
+            .map(|(_, id)| id.clone())
+            .collect();
+        for event in events {
+            let id = &event.event_id;
+            if !observed.insert(id.clone())
+                || messages
+                    .get(id)
+                    .is_some_and(|link| link.matrix_position.is_some())
+            {
+                continue;
+            }
+            let position = self
+                .recent_matrix_events
+                .back()
+                .map_or(1, |(pos, _)| pos + 1);
+            self.recent_matrix_events.push_back((position, id.clone()));
+            if let Some(link) = messages.get_mut(id) {
+                link.matrix_position.get_or_insert(position);
+            }
+        }
+    }
+
+    fn position(&self, id: &str) -> Option<u64> {
+        self.recent_matrix_events
+            .iter()
+            .rev()
+            .find_map(|(pos, event)| (event == id).then_some(*pos))
+    }
+
+    pub fn queue<'a>(
+        &mut self,
+        targets: impl Iterator<Item = &'a str>,
+        messages: &BTreeMap<String, LinkedMessage>,
+    ) {
+        let targets: BTreeSet<_> = targets.collect();
+        if !targets.is_empty() {
+            let through = targets
+                .iter()
+                .filter_map(|id| {
+                    self.position(id)
+                        .or_else(|| messages.get(*id)?.matrix_position)
+                })
+                .max();
+            self.pending_matrix_reads.extend(
+                messages
+                    .iter()
+                    .filter(|(id, link)| {
+                        let reached = targets.contains(id.as_str())
+                            || link
+                                .matrix_position
+                                .zip(through)
+                                .is_some_and(|(pos, end)| pos <= end);
+                        reached
+                            && !link.read_on_matrix
+                            && matches!(link.origin, None | Some(MessageOrigin::Delta))
+                    })
+                    .map(|(id, _)| id.clone()),
+            );
+        }
+        // Keep recent anchors even if nothing was bridged at those positions.
+        let excess = self.recent_matrix_events.len().saturating_sub(512);
+        self.recent_matrix_events.drain(..excess);
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub enum MessageOrigin {
+    Delta,
+    Matrix,
+    OwnMatrix,
 }
 
 #[derive(Deserialize, Serialize)]
 pub struct LinkedMessage {
     pub delta_id: u32,
+    pub origin: Option<MessageOrigin>,
+    pub matrix_position: Option<u64>,
+    #[serde(default)]
+    pub read_on_matrix: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matrix_reactions: Vec<MatrixReaction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,9 +140,12 @@ pub struct LinkedMessage {
 }
 
 impl LinkedMessage {
-    pub fn new(delta_id: u32) -> Self {
+    pub fn new(delta_id: u32, origin: MessageOrigin) -> Self {
         Self {
             delta_id,
+            origin: Some(origin),
+            matrix_position: None,
+            read_on_matrix: false,
             matrix_reactions: Vec::new(),
             mirrored_delta_reaction: None,
         }
@@ -210,6 +303,48 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_matrix_read_position_acknowledges_earlier_delta_messages() -> Result<()> {
+        let mut reads = ReadSync::default();
+        let mut messages = BTreeMap::from([
+            (
+                "$legacy".into(),
+                serde_json::from_value(json!({"delta_id": 9}))?,
+            ),
+            (
+                "$before".into(),
+                LinkedMessage::new(10, MessageOrigin::Delta),
+            ),
+            (
+                "$matrix".into(),
+                LinkedMessage::new(11, MessageOrigin::Matrix),
+            ),
+            (
+                "$after".into(),
+                LinkedMessage::new(12, MessageOrigin::Delta),
+            ),
+        ]);
+        let timeline: Vec<Event> = ["$before", "$matrix", "$anchor", "$after"]
+            .into_iter()
+            .map(|id| {
+                serde_json::from_value(json!({"event_id": id, "sender": "@user:example.org"}))
+            })
+            .collect::<serde_json::Result<_>>()?;
+        reads.observe(&timeline, &mut messages);
+        reads.queue(["$anchor", "$legacy", "$unknown"].into_iter(), &messages);
+        assert_eq!(
+            reads.pending_matrix_reads,
+            BTreeSet::from(["$before".into(), "$legacy".into()])
+        );
+
+        reads.pending_matrix_reads.clear();
+        messages.get_mut("$before").unwrap().read_on_matrix = true;
+        reads.queue(["$anchor"].into_iter(), &messages);
+        assert!(reads.pending_matrix_reads.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn removing_the_latest_matrix_reaction_restores_the_previous_one() {

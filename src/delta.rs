@@ -13,6 +13,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
+const SELF_CONTACT: u32 = 1;
+const OUT_MDN_RCVD: u32 = 28;
+
 pub struct Delta {
     child: Child,
     input: ChildStdin,
@@ -29,6 +32,7 @@ pub struct Message {
     pub id: u32,
     pub chat_id: u32,
     pub from_id: u32,
+    state: u32,
     pub text: String,
     pub is_info: bool,
     pub show_padlock: bool,
@@ -51,6 +55,10 @@ enum MessageQuote {
 }
 
 impl Message {
+    pub fn has_read_receipt(&self) -> bool {
+        self.from_id == SELF_CONTACT && self.state == OUT_MDN_RCVD
+    }
+
     pub fn reply_target(&self) -> Option<u32> {
         match self.quote {
             Some(MessageQuote::WithMessage {
@@ -81,6 +89,7 @@ impl Reactions {
 pub struct DeltaEvents {
     pub invites: VecDeque<(u32, u32, u32)>,
     pub reactions: Vec<ReactionChange>,
+    pub reads: Vec<(u32, u32, u32)>,
 }
 
 pub struct ReactionChange {
@@ -120,6 +129,10 @@ enum EventKind {
         msg_id: u32,
         contact_id: u32,
     },
+    #[serde(rename_all = "camelCase")]
+    MsgRead { chat_id: u32, msg_id: u32 },
+    #[serde(rename_all = "camelCase")]
+    MsgReadCountChanged { chat_id: u32, msg_id: u32 },
     #[serde(other)]
     Other,
 }
@@ -238,6 +251,10 @@ impl Delta {
                         contact: contact_id,
                     });
                 }
+                EventKind::MsgRead { chat_id, msg_id }
+                | EventKind::MsgReadCountChanged { chat_id, msg_id } => {
+                    self.events.reads.push((event.context_id, chat_id, msg_id));
+                }
                 _ => {}
             }
         }
@@ -271,6 +288,7 @@ impl Delta {
 
     pub async fn configure(&mut self, account: u32, relay: &str) -> Result<()> {
         self.config(account, "bot", Some("1")).await?;
+        self.enable_read_receipts(account).await?;
         // The default bot cursor only returns the newest message on its first call.
         self.config(account, "last_msg_id", Some("0")).await?;
         self.call(
@@ -278,6 +296,28 @@ impl Delta {
             json!([account, format!("DCACCOUNT:{relay}")]),
         )
         .await
+    }
+
+    pub async fn enable_read_receipts(&mut self, account: u32) -> Result<()> {
+        // Core only requests receipts for bot messages when this is explicit.
+        self.config(account, "mdns_enabled", Some("1")).await
+    }
+
+    pub async fn mark_seen(&mut self, account: u32, ids: &[u32]) -> Result<()> {
+        self.call("markseen_msgs", json!([account, ids])).await
+    }
+
+    pub async fn read_by(&mut self, account: u32, id: u32, contact: u32) -> Result<bool> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ReadReceipt {
+            contact_id: u32,
+        }
+
+        let receipts: Vec<ReadReceipt> = self
+            .call("get_message_read_receipts", json!([account, id]))
+            .await?;
+        Ok(receipts.iter().any(|receipt| receipt.contact_id == contact))
     }
 
     pub async fn config(&mut self, account: u32, name: &str, value: Option<&str>) -> Result<()> {
@@ -416,6 +456,7 @@ mod tests {
         let mut delta = Delta::spawn(binary, &path)?;
         let account: u32 = delta.call("add_account", json!([])).await?;
         delta.config(account, "last_msg_id", Some("0")).await?;
+        delta.enable_read_receipts(account).await?;
         delta
             .config(account, "displayname", Some("Malta test"))
             .await?;
@@ -464,6 +505,7 @@ mod tests {
         let msg_id = delta
             .send_message(account, chat, json!({"text": "offline message"}))
             .await?;
+        assert!(!delta.read_by(account, msg_id, 1).await?);
         delta.react(account, msg_id, Some("👍")).await?;
         assert!(
             delta
@@ -498,9 +540,7 @@ mod tests {
             .call("get_message_reactions", json!([account, msg_id]))
             .await?;
         assert!(reactions.is_none());
-        delta
-            .config(account, "last_msg_id", Some(&id.to_string()))
-            .await?;
+        delta.mark_seen(account, &[*id]).await?;
         assert!(delta.messages(account).await?.is_empty());
         let reply_id = delta
             .send_message(

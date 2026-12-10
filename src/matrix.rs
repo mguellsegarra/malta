@@ -163,6 +163,42 @@ pub struct Rooms {
 pub struct JoinedRoom {
     #[serde(default)]
     pub timeline: Timeline,
+    #[serde(default)]
+    pub ephemeral: Ephemeral,
+}
+
+#[derive(Default, Deserialize)]
+pub struct Ephemeral {
+    #[serde(default)]
+    events: Vec<Value>,
+}
+
+impl Ephemeral {
+    pub fn read_targets<'a>(
+        &'a self,
+        user: &'a str,
+        direct: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a str> {
+        self.events
+            .iter()
+            .filter(|event| event["type"] == "m.receipt")
+            .filter_map(|event| event["content"].as_object())
+            .flatten()
+            .filter_map(move |(target, receipts)| {
+                let readers = receipts["m.read"].as_object()?;
+                readers
+                    .iter()
+                    .any(|(reader, receipt)| {
+                        reader != user
+                            && direct.is_none_or(|peer| peer == reader)
+                            && receipt.is_object()
+                            && receipt
+                                .get("thread_id")
+                                .is_none_or(|thread| thread == "main")
+                    })
+                    .then_some(target.as_str())
+            })
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -334,7 +370,7 @@ impl Matrix {
             "room": {
                 "timeline": {"limit": 0, "types": []},
                 "state": {"types": []},
-                "ephemeral": {"types": []},
+                "ephemeral": {"types": ["m.receipt"]},
                 "account_data": {"types": []}
             }
         })
@@ -591,6 +627,13 @@ impl Matrix {
         self.send_event(room, "m.room.message", txn, msg).await
     }
 
+    pub async fn send_read_receipt(&self, room: &str, event: &str) -> Result<()> {
+        let _: Value = self
+            .post(&["rooms", room, "receipt", "m.read", event], &json!({}))
+            .await?;
+        Ok(())
+    }
+
     pub async fn react(
         &self,
         room: &str,
@@ -728,6 +771,31 @@ impl Matrix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrix_receipts_use_public_reads_from_the_intended_peer() -> Result<()> {
+        let user = "@owner:example.org";
+        let peer = "@peer:example.org";
+        let ephemeral: Ephemeral = serde_json::from_value(json!({"events": [{
+            "type": "m.receipt", "content": {
+                "$main": {"m.read": {peer: {"thread_id": "main"}}},
+                "$public": {"m.read": {peer: {"ts": 2}}},
+                "$own": {"m.read": {user: {"ts": 3}}},
+                "$private": {"m.read.private": {peer: {"ts": 4}}},
+                "$thread": {"m.read": {peer: {"thread_id": "$root"}}},
+                "$other": {"m.read": {"@other:example.org": {"ts": 5}}}
+            }
+        }]}))?;
+        assert_eq!(
+            ephemeral.read_targets(user, Some(peer)).collect::<Vec<_>>(),
+            ["$main", "$public"]
+        );
+        assert_eq!(
+            ephemeral.read_targets(user, None).collect::<Vec<_>>(),
+            ["$main", "$other", "$public"]
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_matrix_reply_selects_the_parent_and_strips_only_legacy_fallback() -> Result<()> {
