@@ -112,7 +112,7 @@ jobs:
           if [[ -n "$MALTA_EMULATOR" ]]; then
             "$MALTA_EMULATOR" -L "$MALTA_SYSROOT" "$binary_dir/malta" --help
           elif [[ "$MALTA_TARGET" == aarch64-apple-darwin && "$RUNNER_ARCH" != ARM64 ]]; then
-            lipo -verify_arch arm64 "$binary_dir/malta"
+            lipo "$binary_dir/malta" -verify_arch arm64
           else
             "$binary_dir/malta" --help
           fi
