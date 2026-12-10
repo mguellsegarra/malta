@@ -170,7 +170,15 @@ impl Event {
     }
 
     pub fn redacted_event(&self) -> Option<&str> {
+        // Only a wire redaction has been authorized by the homeserver.
+        if self.decrypted || self.kind != "m.room.redaction" {
+            return None;
+        }
         text_field(&self.content, "redacts").or(self.redacts.as_deref())
+    }
+
+    pub fn is_redacted(&self) -> bool {
+        !self.decrypted && self.unsigned["redacted_because"].is_object()
     }
 }
 
@@ -1114,8 +1122,10 @@ mod tests {
             json!({"type": "m.room.redaction", "event_id": "$redaction", "sender": "@me:example.org", "redacts": "$reaction"}),
             json!({"type": "m.room.redaction", "event_id": "$redaction", "sender": "@me:example.org", "content": {"redacts": "$reaction"}}),
         ] {
-            let event: Event = serde_json::from_value(redaction)?;
+            let mut event: Event = serde_json::from_value(redaction)?;
             assert_eq!(event.redacted_event(), Some("$reaction"));
+            event.decrypted = true;
+            assert_eq!(event.redacted_event(), None);
         }
         let legacy: Event =
             serde_json::from_value(json!({"event_id": "$old", "sender": "@me:example.org"}))?;

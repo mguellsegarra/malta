@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-use crate::matrix::Event;
+use crate::matrix::{Event, text_field};
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct Peer {
@@ -38,6 +38,8 @@ pub struct Route {
     pub messages: BTreeMap<String, LinkedMessage>,
     #[serde(default, alias = "pending_delta_reactions")]
     pub pending_delta_updates: BTreeSet<u32>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_delta_deletions: BTreeSet<String>,
     #[serde(default)]
     pub reads: ReadSync,
 }
@@ -107,6 +109,7 @@ impl ReadSync {
                                 .zip(through)
                                 .is_some_and(|(pos, end)| pos <= end);
                         reached
+                            && !link.redacted
                             && !link.read_on_matrix
                             && matches!(link.origin, None | Some(MessageOrigin::Delta))
                     })
@@ -133,6 +136,8 @@ pub struct LinkedMessage {
     pub matrix_position: Option<u64>,
     #[serde(default)]
     pub read_on_matrix: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redacted: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matrix_reactions: Vec<MatrixReaction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,6 +151,7 @@ impl LinkedMessage {
             origin: Some(origin),
             matrix_position: None,
             read_on_matrix: false,
+            redacted: false,
             matrix_reactions: Vec::new(),
             mirrored_delta_reaction: None,
         }
@@ -180,9 +186,67 @@ pub struct MirroredReaction {
 
 impl Route {
     pub fn matrix_message_id(&self, delta_id: u32) -> Option<&str> {
-        self.messages
+        self.messages.iter().find_map(|(id, link)| {
+            (link.delta_id == delta_id && !link.redacted).then_some(id.as_str())
+        })
+    }
+
+    pub fn mark_message_redacted(&mut self, event_id: &str) {
+        // Keep the ID mapping to deduplicate timeline replays.
+        if let Some(link) = self.messages.get_mut(event_id) {
+            link.redacted = true;
+            link.matrix_reactions.clear();
+            link.mirrored_delta_reaction = None;
+            self.pending_delta_updates.remove(&link.delta_id);
+            self.reads.pending_matrix_reads.remove(event_id);
+        }
+        self.pending_delta_deletions.remove(event_id);
+    }
+
+    pub fn queue_matrix_events(&mut self, events: Vec<Event>, user: &str, txn_prefix: &str) {
+        // A redaction can arrive while the target is still queued waiting for room keys.
+        let redacted: BTreeSet<_> = self
+            .pending
             .iter()
-            .find_map(|(id, link)| (link.delta_id == delta_id).then_some(id.as_str()))
+            .chain(&events)
+            .filter_map(|event| {
+                event
+                    .redacted_event()
+                    .map(str::to_owned)
+                    .or_else(|| event.is_redacted().then(|| event.event_id.clone()))
+            })
+            .collect();
+        let visible = |event: &Event| {
+            event.kind == "m.room.redaction"
+                || event.is_redacted()
+                || !redacted.contains(&event.event_id)
+        };
+        self.pending.retain(visible);
+        if events.is_empty() {
+            return;
+        }
+        let mut seen: BTreeSet<_> = self
+            .pending
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect();
+        self.pending.extend(events.into_iter().filter(|event| {
+            if event.is_redacted() && event.kind != "m.room.redaction" {
+                return self
+                    .messages
+                    .get(&event.event_id)
+                    .is_some_and(|link| !link.redacted)
+                    && seen.insert(event.event_id.clone());
+            }
+            let sent_here = event.sender == user
+                && text_field(&event.unsigned, "transaction_id")
+                    .is_some_and(|txn| txn.starts_with(txn_prefix));
+            !sent_here
+                && visible(event)
+                && !self.matrix_echoes.contains(&event.event_id)
+                && !self.messages.contains_key(&event.event_id)
+                && seen.insert(event.event_id.clone())
+        }));
     }
 
     pub fn remember_matrix_echo(&mut self, id: String) {
@@ -307,7 +371,47 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn matrix_redactions_cancel_queued_messages_and_keep_delivered_links() -> Result<()> {
+        let mut route: Route = serde_json::from_value(json!({
+            "shortcut": 1, "room": "!room:example.org", "pending": [],
+            "matrix_echoes": [], "messages": {"$delivered": {"delta_id": 10}}
+        }))?;
+        let user = "@malta:example.org";
+        let events = |events: Value| serde_json::from_value::<Vec<Event>>(events);
+        route.queue_matrix_events(
+            events(json!([
+                {"event_id": "$waiting", "sender": user, "type": "m.room.encrypted"}
+            ]))?,
+            user,
+            "malta-",
+        );
+        assert_eq!(route.pending.len(), 1);
+        route.queue_matrix_events(
+            events(json!([
+                {"event_id": "$redaction", "sender": user, "type": "m.room.redaction",
+                 "content": {"redacts": "$waiting"}},
+                {"event_id": "$delivered", "sender": user, "type": "m.room.encrypted",
+                 "unsigned": {"redacted_because": {"type": "m.room.redaction"}}}
+            ]))?,
+            user,
+            "malta-",
+        );
+        assert_eq!(
+            route
+                .pending
+                .iter()
+                .map(|event| event.event_id.as_str())
+                .collect::<Vec<_>>(),
+            ["$redaction", "$delivered"]
+        );
+        route.mark_message_redacted("$delivered");
+        assert!(route.messages.contains_key("$delivered"));
+        assert_eq!(route.matrix_message_id(10), None);
+        Ok(())
+    }
 
     #[test]
     fn a_matrix_read_position_acknowledges_earlier_delta_messages() -> Result<()> {

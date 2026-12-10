@@ -305,11 +305,17 @@ impl Bridge {
             }
         }
         // Core only reports live changes. Recheck saved messages after a restart.
+        let prefix = self.txn_prefix();
         for route in self.store.state.routes.values_mut() {
+            route.queue_matrix_events(Vec::new(), &self.matrix.user, &prefix);
             if route.peer.is_some() {
-                route
-                    .pending_delta_updates
-                    .extend(route.messages.values().map(|link| link.delta_id));
+                route.pending_delta_updates.extend(
+                    route
+                        .messages
+                        .values()
+                        .filter(|link| !link.redacted)
+                        .map(|link| link.delta_id),
+                );
             }
         }
         self.store.save()?;
@@ -368,6 +374,21 @@ impl Bridge {
                     && route.peer.is_some_and(|peer| peer.chat == chat)
             }) {
                 queued |= route.pending_delta_updates.insert(message);
+            }
+        }
+        for (account, chat, message) in events.deletions {
+            if let Some(route) = self.store.state.routes.values_mut().find(|route| {
+                route.account == Some(account)
+                    && route.closing.is_none()
+                    && route.peer.is_some_and(|peer| peer.chat == chat)
+            }) && let Some(id) = route.matrix_message_id(message)
+            {
+                let origin = route.messages[id].origin;
+                if matches!(origin, Some(MessageOrigin::Delta))
+                    || (origin.is_none() && route.matrix_echoes.iter().any(|echo| echo == id))
+                {
+                    queued |= route.pending_delta_deletions.insert(id.to_owned());
+                }
             }
         }
         if queued {
@@ -716,6 +737,7 @@ impl Bridge {
                 matrix_echoes: VecDeque::new(),
                 messages: Default::default(),
                 pending_delta_updates: Default::default(),
+                pending_delta_deletions: Default::default(),
                 reads: Default::default(),
             },
         );
@@ -1015,31 +1037,14 @@ impl Bridge {
                 let Some(join) = sync.rooms.join.remove(&route.room) else {
                     continue;
                 };
-                let mut events = join.timeline.events;
+                let events = join.timeline.events;
                 route.reads.observe(&events, &mut route.messages);
                 route.reads.queue(
                     join.ephemeral
                         .read_targets(&self.matrix.user, route.direct_user.as_deref()),
                     &route.messages,
                 );
-                let mut seen: BTreeSet<String> = route
-                    .pending
-                    .iter()
-                    .map(|event| event.event_id.clone())
-                    .collect();
-                for event in events.iter().filter(|event| {
-                    route.matrix_echoes.contains(&event.event_id)
-                        || route.messages.contains_key(&event.event_id)
-                }) {
-                    seen.insert(event.event_id.clone());
-                }
-                events.retain(|event| {
-                    let sent_here = event.sender == self.matrix.user
-                        && text_field(&event.unsigned, "transaction_id")
-                            .is_some_and(|txn| txn.starts_with(&prefix));
-                    !sent_here && seen.insert(event.event_id.clone())
-                });
-                route.pending.extend(events);
+                route.queue_matrix_events(events, &self.matrix.user, &prefix);
             }
         }
         self.store.state.since = Some(sync.next_batch);
@@ -1056,6 +1061,7 @@ impl Bridge {
                 && (route.peer.is_none()
                     || (route.pending.is_empty()
                         && route.pending_delta_updates.is_empty()
+                        && route.pending_delta_deletions.is_empty()
                         && route.reads.pending_matrix_reads.is_empty())))
         {
             return Ok(());
@@ -1071,6 +1077,8 @@ impl Bridge {
             self.report("sync Chatmail profile", result)?;
         }
         if let Some(peer) = peer {
+            self.deliver_delta_deletions(shortcut, account, &room_id)
+                .await?;
             let result = self.deliver_matrix_reads(shortcut, account, peer).await;
             self.report("Matrix read receipt", result)?;
             let pending = self.store.state.routes[&shortcut].pending.len().min(50);
@@ -1080,9 +1088,7 @@ impl Bridge {
                 let Some(mut event) = route.pending.front().cloned() else {
                     break;
                 };
-                if event.kind == "m.room.encrypted"
-                    && event.unsigned.get("redacted_because").is_none()
-                {
+                if event.kind == "m.room.encrypted" && !event.is_redacted() {
                     let Some(decrypted) = self.matrix.decrypt(&room_id, &event).await? else {
                         // Keep ciphertext queued while the device waits for the room key.
                         waiting_for_keys = true;
@@ -1107,6 +1113,28 @@ impl Bridge {
                         .then(|| room.sender_name(&event.sender))
                 };
                 match event.kind.as_str() {
+                    "m.room.redaction" => {
+                        if let Some(target) = event.redacted_event() {
+                            if route.messages.contains_key(target) {
+                                self.apply_matrix_message_redaction(
+                                    shortcut, account, peer, target,
+                                )
+                                .await?;
+                            } else {
+                                self.apply_matrix_reaction(shortcut, account, peer.chat, &event)
+                                    .await?;
+                            }
+                        }
+                    }
+                    _ if event.is_redacted() => {
+                        self.apply_matrix_message_redaction(
+                            shortcut,
+                            account,
+                            peer,
+                            &event.event_id,
+                        )
+                        .await?;
+                    }
                     "m.room.message"
                         if (!room.encrypted || event.decrypted)
                             && !route.messages.contains_key(&event.event_id) =>
@@ -1119,6 +1147,7 @@ impl Bridge {
                         let reply_to = event
                             .reply_target()
                             .and_then(|id| route.messages.get(id))
+                            .filter(|link| !link.redacted)
                             .map(|link| link.delta_id);
                         if let Some(id) = self
                             .send_delta_message(account, peer.chat, &event, sender, reply_to)
@@ -1133,7 +1162,7 @@ impl Bridge {
                                 .insert(event.event_id, LinkedMessage::new(id, origin));
                         }
                     }
-                    "m.reaction" | "m.room.redaction" => {
+                    "m.reaction" => {
                         self.apply_matrix_reaction(shortcut, account, peer.chat, &event)
                             .await?;
                     }
@@ -1156,6 +1185,83 @@ impl Bridge {
             self.deliver_delta_updates(shortcut, account, peer, &room_id)
                 .await?;
         }
+        Ok(())
+    }
+
+    async fn deliver_delta_deletions(
+        &mut self,
+        shortcut: u32,
+        account: u32,
+        room: &str,
+    ) -> Result<()> {
+        let route = &self.store.state.routes[&shortcut];
+        let targets: Vec<_> = route
+            .pending_delta_deletions
+            .iter()
+            .take(25)
+            .cloned()
+            .collect();
+        let prefix = self.txn_prefix();
+        for target in targets {
+            let id = self.store.state.routes[&shortcut].messages[&target].delta_id;
+            let txn = format!("{prefix}delete-{account}-{id}");
+            let result = self.matrix.redact(room, &txn, &target).await;
+            let route = self
+                .store
+                .state
+                .routes
+                .get_mut(&shortcut)
+                .context("chat missing")?;
+            if result.is_ok() {
+                route.mark_message_redacted(&target);
+                self.store.save()?;
+            } else if result.as_ref().is_err_and(|error| matrix::forbidden(error)) {
+                route.pending_delta_deletions.remove(&target);
+                self.store.save()?;
+            }
+            self.report("Delta message deletion", result)?;
+        }
+        Ok(())
+    }
+
+    async fn apply_matrix_message_redaction(
+        &mut self,
+        shortcut: u32,
+        account: u32,
+        peer: Peer,
+        target: &str,
+    ) -> Result<()> {
+        let route = &self.store.state.routes[&shortcut];
+        let Some(link) = route.messages.get(target).filter(|link| !link.redacted) else {
+            return Ok(());
+        };
+        if !matches!(link.origin, Some(MessageOrigin::Delta)) {
+            let id = link.delta_id;
+            let messages = self.delta.messages_by_ids(account, vec![id]).await?;
+            match &messages[0].1 {
+                MessageResult::Message(message)
+                    if message.id == id && message.chat_id == peer.chat =>
+                {
+                    // Legacy links may have no origin. Only the sender can retract a Chatmail message.
+                    if message.is_outgoing() {
+                        self.delta.delete_for_everyone(account, id).await?;
+                    }
+                }
+                MessageResult::Message(_) => {
+                    bail!("Delta redaction target does not match the linked message")
+                }
+                MessageResult::LoadingError { error } if error == "Message does not exist" => {}
+                MessageResult::LoadingError { error } => {
+                    bail!("load Delta redaction target: {error}")
+                }
+            }
+        }
+        self.store
+            .state
+            .routes
+            .get_mut(&shortcut)
+            .context("chat missing")?
+            .mark_message_redacted(target);
         Ok(())
     }
 
@@ -1222,7 +1328,7 @@ impl Bridge {
             else {
                 return Ok(());
             };
-            let Some(link) = route.messages.get(target) else {
+            let Some(link) = route.messages.get(target).filter(|link| !link.redacted) else {
                 return Ok(());
             };
             if link
@@ -1330,6 +1436,21 @@ impl Bridge {
                 (Some(matrix_id), MessageResult::Message(message))
                     if message.chat_id == peer.chat =>
                 {
+                    if route.messages[&matrix_id].origin.is_none() && is_peer(peer, &message) {
+                        // Older links did not record which service sent the original.
+                        let route = self
+                            .store
+                            .state
+                            .routes
+                            .get_mut(&shortcut)
+                            .context("chat missing")?;
+                        let link = route
+                            .messages
+                            .get_mut(&matrix_id)
+                            .context("message missing")?;
+                        link.origin = Some(MessageOrigin::Delta);
+                        changed = true;
+                    }
                     let emoji = message
                         .reactions
                         .as_ref()

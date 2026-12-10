@@ -55,8 +55,12 @@ enum MessageQuote {
 }
 
 impl Message {
+    pub fn is_outgoing(&self) -> bool {
+        self.from_id == SELF_CONTACT
+    }
+
     pub fn has_read_receipt(&self) -> bool {
-        self.from_id == SELF_CONTACT && self.state == OUT_MDN_RCVD
+        self.is_outgoing() && self.state == OUT_MDN_RCVD
     }
 
     pub fn reply_target(&self) -> Option<u32> {
@@ -90,6 +94,7 @@ pub struct DeltaEvents {
     pub invites: VecDeque<(u32, u32, u32)>,
     pub reactions: Vec<ReactionChange>,
     pub reads: Vec<(u32, u32, u32)>,
+    pub deletions: Vec<(u32, u32, u32)>,
 }
 
 pub struct ReactionChange {
@@ -133,6 +138,8 @@ enum EventKind {
     MsgRead { chat_id: u32, msg_id: u32 },
     #[serde(rename_all = "camelCase")]
     MsgReadCountChanged { chat_id: u32, msg_id: u32 },
+    #[serde(rename_all = "camelCase")]
+    MsgDeleted { chat_id: u32, msg_id: u32 },
     #[serde(other)]
     Other,
 }
@@ -257,6 +264,11 @@ impl Delta {
                 | EventKind::MsgReadCountChanged { chat_id, msg_id } => {
                     self.events.reads.push((event.context_id, chat_id, msg_id));
                 }
+                EventKind::MsgDeleted { chat_id, msg_id } => {
+                    self.events
+                        .deletions
+                        .push((event.context_id, chat_id, msg_id));
+                }
                 _ => {}
             }
         }
@@ -332,6 +344,11 @@ impl Delta {
 
     pub async fn send_message(&mut self, account: u32, chat: u32, data: Value) -> Result<u32> {
         self.call("send_msg", json!([account, chat, data])).await
+    }
+
+    pub async fn delete_for_everyone(&mut self, account: u32, id: u32) -> Result<()> {
+        self.call("delete_messages_for_all", json!([account, [id]]))
+            .await
     }
 
     pub async fn react(&mut self, account: u32, msg_id: u32, key: Option<&str>) -> Result<()> {
@@ -558,6 +575,26 @@ mod tests {
             bail!("expected the saved reply");
         };
         assert_eq!(reply.reply_target(), Some(msg_id));
+        delta.delete_for_everyone(account, reply_id).await?;
+        let deleted = delta.messages_by_ids(account, vec![reply_id]).await?;
+        assert!(matches!(
+            deleted.as_slice(),
+            [(_, MessageResult::LoadingError { error })] if error == "Message does not exist"
+        ));
+        let deletion = async {
+            loop {
+                if delta
+                    .events()
+                    .await?
+                    .deletions
+                    .contains(&(account, chat, reply_id))
+                {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), deletion).await??;
         delta.call::<()>("remove_account", json!([account])).await?;
         assert!(
             delta
