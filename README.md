@@ -63,3 +63,7 @@ Download the archive for your platform from GitHub Releases. Development builds 
 
 - [Setup and everyday use](doc/usage.md) includes the command reference.
 - [How the bridge works](doc/operations.md) covers ownership, delivery, persistent state, and troubleshooting.
+
+## License
+
+Malta is released under the [MIT License](LICENSE).
